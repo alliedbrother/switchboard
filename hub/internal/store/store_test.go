@@ -669,8 +669,7 @@ func TestTwoFoldersCanStageTheSameMessageID(t *testing.T) {
 }
 
 // Intent (review finding "fts-schema-open-race"): opening an up-to-date database changes nothing in its
-// schema, so the insert trigger is never dropped under another process's feet; an old database is brought
-// forward once, and its mail stays searchable.
+// schema, so the insert trigger is never dropped under another process's feet.
 func TestOpeningAnUpToDateDatabaseLeavesItsSchemaUntouched(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.db")
 	version := func() int {
@@ -688,5 +687,53 @@ func TestOpeningAnUpToDateDatabaseLeavesItsSchemaUntouched(t *testing.T) {
 	first := version()
 	if second := version(); second != first {
 		t.Errorf("reopening changed the schema (version %d to %d)", first, second)
+	}
+}
+
+// Intent (review finding "fts-migration-test-claim"): a database written before schema version 2 is brought
+// forward on open: its mail stays searchable, mail stored afterwards is indexed, and the old identity index
+// is gone.
+func TestOldDatabaseIsMigratedAndItsMailStaysSearchable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddAccount(Account{ID: "acct1", Name: "acct1", Kind: "imap", Addr: "a:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddMessage(msg(1, "T", "Pelican plan", "pelican body", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP TRIGGER messages_ai",
+		"DROP INDEX messages_identity_v2",
+		"CREATE UNIQUE INDEX messages_identity ON messages(account, message_id, live) WHERE message_id != ''",
+		"PRAGMA user_version=0",
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	s.Close()
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if hits, _ := s.Search("pelican", 10); len(hits) != 1 {
+		t.Errorf("existing mail: %d hits after migration, want 1", len(hits))
+	}
+	if _, err := s.AddMessage(msg(2, "U", "Heron plan", "heron body", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if hits, _ := s.Search("heron", 10); len(hits) != 1 {
+		t.Errorf("new mail: %d hits after migration, want 1 (the insert trigger was not restored)", len(hits))
+	}
+	var old int
+	s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='messages_identity'").Scan(&old)
+	if old != 0 {
+		t.Error("the old identity index survived the migration")
 	}
 }
