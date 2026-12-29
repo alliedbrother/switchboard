@@ -2,6 +2,7 @@ package hubapp
 
 import (
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/switchboard-app/switchboard/hub/internal/config"
@@ -119,5 +120,37 @@ func TestTwoHubsUnderOneLoginKeepSeparateCredentials(t *testing.T) {
 	defer again.Close()
 	if again.AdminToken != a1.AdminToken || len(services) != 2 {
 		t.Errorf("a restarted hub did not find its own namespace (services %d)", len(services))
+	}
+}
+
+// Intent (review finding "mac-hub-credential-backend"): two processes opening one data directory for the first
+// time agree on one Keychain namespace, so neither is left attached to a service later opens cannot find.
+func TestFirstOpensOfOneDirectoryShareOneKeychainNamespace(t *testing.T) {
+	dir := t.TempDir()
+	const n = 16
+	ids := make([]string, n)
+	errs := make([]error, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ids[i], errs[i] = keychainNamespace(dir)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := range ids {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if ids[i] != ids[0] {
+			t.Fatalf("opens disagree on the namespace: %q and %q", ids[0], ids[i])
+		}
+	}
+	if again, _ := keychainNamespace(dir); again != ids[0] {
+		t.Errorf("a later open found %q, want %q", again, ids[0])
 	}
 }

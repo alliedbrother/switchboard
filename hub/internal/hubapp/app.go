@@ -133,15 +133,42 @@ func (a *App) SyncLoop(ctx context.Context) {
 // share the admin token or a mailbox credential, and a hub finds its own items again after a restart.
 func keychainNamespace(dataDir string) (string, error) {
 	path := filepath.Join(dataDir, "keychain-id")
-	if b, err := os.ReadFile(path); err == nil {
-		if id := strings.TrimSpace(string(b)); len(id) == 32 {
-			return id, nil
-		}
+	read := func() (string, bool) {
+		b, err := os.ReadFile(path)
+		id := strings.TrimSpace(string(b))
+		return id, err == nil && len(id) == 32
+	}
+	if id, ok := read(); ok {
+		return id, nil
 	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	id := hex.EncodeToString(raw)
-	return id, os.WriteFile(path, []byte(id+"\n"), 0o600)
+	// The id is written to a private file and linked into place: the link is atomic and fails if another
+	// process got there first, so two first opens of one directory end up with the same id and no reader
+	// ever sees a half-written file.
+	tmp, err := os.CreateTemp(dataDir, "keychain-id-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(id + "\n"); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Link(tmp.Name(), path); err != nil {
+		if got, ok := read(); ok {
+			return got, nil
+		}
+		return "", err
+	}
+	return id, nil
 }
