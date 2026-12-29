@@ -316,8 +316,19 @@ func fetchHead(c *imapclient.Client, uid imap.UID) (*imapclient.FetchMessageBuff
 		return &imapclient.FetchMessageBuffer{UID: uid}, nil
 	}
 	fields := sectionBytes(hd[0])
-	// A header-field section ends with a blank line on most servers, but GreenMail omits it; the reader
-	// needs it, so it is added when missing.
+	if len(fields) == 0 {
+		// The client quotes the field names, and GreenMail answers a quoted list with an empty section. A
+		// section with no fields is never a valid answer for these always-present fields, so the whole
+		// header is read instead: unbounded on such a server, correct on all.
+		full, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Specifier: imap.PartSpecifierHeader, Peek: true}}}).Collect()
+		if err != nil {
+			return nil, fmt.Errorf("uid %d: header: %w", uid, err)
+		}
+		if len(full) > 0 {
+			fields = sectionBytes(full[0])
+		}
+	}
+	// The header reader needs the terminating blank line, which a field-list section may lack.
 	if !bytes.HasSuffix(fields, []byte("\r\n\r\n")) {
 		fields = append(append([]byte(nil), fields...), "\r\n"...)
 	}
