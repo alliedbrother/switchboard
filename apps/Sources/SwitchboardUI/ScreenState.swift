@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 import SwitchboardKit
 
 public enum Sidebar: Hashable { case all, account(String), manage }
@@ -21,16 +22,31 @@ public final class MainScreen {
 
     public var showsAccounts: Bool { sidebar == .manage }
 
-    /// Picks a mailbox or the Accounts page. A mailbox clears the open conversation and reloads the list.
-    public func choose(_ entry: Sidebar) async {
+    /// Applies a sidebar choice at once: the entry, the mailbox filter and the cleared conversation change
+    /// together, before any reload, so no frame pairs the new entry with the old mailbox's mail or thread.
+    /// Returns whether a mailbox list needs reloading.
+    @discardableResult
+    public func pick(_ entry: Sidebar?) -> Bool {
         sidebar = entry
         switch entry {
-        case .account(let id): inbox.accountFilter = id
-        case .all: inbox.accountFilter = nil
-        case .manage: return
+        case .account(let id)?: inbox.accountFilter = id
+        case .all?: inbox.accountFilter = nil
+        case .manage?, nil: return false
         }
         selection = nil
-        await inbox.refresh()
+        return true
+    }
+
+    /// The sidebar list's selection. Its setter is the synchronous path the list takes on a click.
+    public var sidebarBinding: Binding<Sidebar?> {
+        Binding(get: { self.sidebar }, set: { [self] new in
+            if pick(new) { Task { await inbox.refresh() } }
+        })
+    }
+
+    /// Picks a mailbox or the Accounts page and waits for the reload.
+    public func choose(_ entry: Sidebar) async {
+        if pick(entry) { await inbox.refresh() }
     }
 
     /// Opens a conversation in the right pane.

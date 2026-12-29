@@ -84,7 +84,7 @@ public struct MainView: View {
     }
 
     var sidebarList: some View {
-        List(selection: $screen.sidebar) {
+        List(selection: screen.sidebarBinding) {
             Section("Mail") {
                 Label("All mail", systemImage: "tray.full").tag(Sidebar.all)
                 ForEach(accounts.accounts.value) { a in
@@ -94,9 +94,6 @@ public struct MainView: View {
             Section { Label("Accounts…", systemImage: "gearshape").tag(Sidebar.manage) }
         }
         .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-        .onChange(of: screen.sidebar) { _, new in
-            if let new { Task { await screen.choose(new) } }
-        }
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 4) {
                 if let n = session.notice { Text(n).font(.caption).foregroundStyle(.secondary) }

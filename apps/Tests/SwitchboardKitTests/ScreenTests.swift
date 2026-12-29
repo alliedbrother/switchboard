@@ -106,4 +106,28 @@ import Testing
         #expect(screen.selection == nil && screen.thread == nil)
         #expect(screen.inbox.shownList.value.map(\.id) == [cs[0].id])
     }
+
+    // Intent (finding "mac-view-results-keyed-by-selection"): the sidebar list sets its selection through the
+    // binding the view uses; the filter, the visible list and the open thread change in that same step, not
+    // after an asynchronous reload.
+    @Test func aSidebarClickThroughTheViewBindingChangesFilterListAndThreadAtOnce() async throws {
+        let cs = try decode(ConversationList.self, "conversations").conversations
+        let ms = try decode(MessageList.self, "messages").messages
+        let svc = FakeService(convs: { acct in acct == "a1" ? [cs[0]] : cs }, msgs: { _ in ms })
+        let screen = MainScreen(inbox: InboxModel(service: svc), accounts: AccountsModel(service: svc))
+        await screen.choose(.all)
+        await screen.select(cs[1].id)
+        #expect(screen.thread?.value.isEmpty == false)
+
+        screen.sidebarBinding.wrappedValue = .account("a1")
+        // No await has happened: nothing of All mail may be shown under the new entry.
+        #expect(screen.sidebar == .account("a1"))
+        #expect(screen.inbox.accountFilter == "a1")
+        #expect(screen.selection == nil && screen.thread == nil)
+        #expect(screen.inbox.shownList.value.isEmpty, "the old mailbox's rows are not shown for the new entry")
+        #expect(screen.inbox.shownList.isPending)
+
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(screen.inbox.shownList.value.map(\.id) == [cs[0].id])
+    }
 }
