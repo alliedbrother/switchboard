@@ -259,6 +259,9 @@ func TestRejectedReAddKeepsASeededAccountRemoved(t *testing.T) {
 	if _, err := h.AddAccount(context.Background(), bad); err == nil {
 		t.Fatal("wrong password accepted")
 	}
+	if v, ok, _ := h.Vault.Get("imap-" + id); !ok || v != testmail.Password {
+		t.Errorf("a rejected re-add changed the operator's credential: present=%v value=%q", ok, v)
+	}
 	h.Seed([]store.Account{seeded}) // the next start
 	if accts, _ := h.Store.Accounts(); len(accts) != 0 {
 		t.Errorf("a rejected re-add let the removed account come back: %+v", accts)
@@ -269,6 +272,37 @@ func TestRejectedReAddKeepsASeededAccountRemoved(t *testing.T) {
 	}
 	if gone, _ := h.Store.SeedRemoved(id); gone {
 		t.Error("a successful re-add left the removal in force")
+	}
+	// The next start seeds the unchanged config again: the verified re-add keeps its name and settings.
+	h.Seed([]store.Account{seeded})
+	got, _, _ := h.Store.Account(id)
+	if got.Name != "again" {
+		t.Errorf("seeding replaced the verified re-add with the config's settings: name %q", got.Name)
+	}
+}
+
+// Intent (review finding "account-removal-credential-cleanup"): removing one account never queues or deletes
+// a credential another account still names.
+func TestRemovingOneAccountKeepsACredentialAnotherStillUses(t *testing.T) {
+	h := newHub(t)
+	h.Vault.Set("shared", "pw")
+	for _, id := range []string{"a1", "a2"} {
+		if err := h.Store.AddAccount(store.Account{ID: id, Name: id, Kind: "imap", Addr: id + ":143", Security: "none", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:shared"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.Store.OwnSecret("shared")
+	if err := h.RemoveAccount("a1"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, _ := h.Vault.Get("shared"); !ok || v != "pw" {
+		t.Fatalf("the credential a2 still uses was deleted: present=%v", ok)
+	}
+	if err := h.RemoveAccount("a2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := h.Vault.Get("shared"); ok {
+		t.Error("the credential was kept after its last account was removed")
 	}
 }
 

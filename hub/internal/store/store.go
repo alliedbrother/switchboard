@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS folder_refs (
   PRIMARY KEY (account, folder, uidvalidity, uid)
 );
 CREATE TABLE IF NOT EXISTS seed_removed (id TEXT PRIMARY KEY);
+-- Accounts the app re-added after verifying their login: a later config seed leaves them as verified.
+CREATE TABLE IF NOT EXISTS user_accounts (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS owned_secrets (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS pending_cleanup (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS messages (
@@ -174,11 +176,29 @@ func (s *Store) AddAccount(a Account) error {
 	return err
 }
 
-// ClearSeedRemoved lets a config-declared account be seeded again; the hub calls it once a re-added account
-// has logged in, so a rejected re-add leaves the removal in force.
-func (s *Store) ClearSeedRemoved(id string) error {
-	_, err := s.db.Exec(`DELETE FROM seed_removed WHERE id=?`, id)
-	return err
+// CommitReAdd records that an account was added from the app and its login verified: a removal mark for the
+// same id is lifted, and later config seeding leaves the verified settings alone. The hub calls it only after
+// the login succeeded, so a rejected re-add leaves the removal in force.
+func (s *Store) CommitReAdd(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM seed_removed WHERE id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO user_accounts(id) VALUES (?)`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UserAdded reports whether the app added the account itself.
+func (s *Store) UserAdded(id string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM user_accounts WHERE id=?`, id).Scan(&n)
+	return n > 0, err
 }
 
 // OwnSecret records that the hub created the vault entry `name`, and drops any cleanup still pending for the
@@ -200,6 +220,10 @@ func (s *Store) OwnSecret(name string) error {
 
 // PendingCleanups lists hub-created credentials whose account is gone but whose deletion has not finished.
 func (s *Store) PendingCleanups() ([]string, error) {
+	// A credential a live account still names is never deleted, whichever removal queued it.
+	if _, err := s.db.Exec(`DELETE FROM pending_cleanup WHERE 'vault:'||name IN (SELECT secret_name FROM accounts)`); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(`SELECT name FROM pending_cleanup ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -234,7 +258,7 @@ func (s *Store) RemoveAccount(id string, tombstone bool) error {
 	if err := tx.QueryRow(`SELECT secret_name FROM accounts WHERE id=?`, id).Scan(&secretName); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM folder_refs WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`} {
+	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM folder_refs WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`, `DELETE FROM user_accounts WHERE id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -249,7 +273,11 @@ func (s *Store) RemoveAccount(id string, tombstone bool) error {
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM owned_secrets WHERE name=?`, name).Scan(&n); err != nil {
 			return err
 		}
-		if n > 0 {
+		var shared int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM accounts WHERE secret_name=?`, "vault:"+name).Scan(&shared); err != nil {
+			return err
+		}
+		if n > 0 && shared == 0 {
 			if _, err := tx.Exec(`DELETE FROM owned_secrets WHERE name=?`, name); err != nil {
 				return err
 			}
@@ -331,7 +359,7 @@ func (s *Store) DeleteAccount(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM folder_refs WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`} {
+	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM folder_refs WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`, `DELETE FROM user_accounts WHERE id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}

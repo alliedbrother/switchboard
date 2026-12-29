@@ -194,10 +194,25 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 		return store.Account{}, err
 	}
 	secretName := "imap-" + id
-	rollback := func() error { return errors.Join(h.Store.RemoveAccount(id, false), h.drainCleanups()) }
-	if err := h.Store.OwnSecret(secretName); err != nil {
-		rollback()
+	// An entry that is already there is the operator's: the hub does not take it over, and a rejected login
+	// puts the operator's value back instead of deleting it.
+	prev, had, err := h.Vault.Get(secretName)
+	if err != nil {
+		h.Store.RemoveAccount(id, false)
 		return store.Account{}, err
+	}
+	rollback := func() error {
+		errs := []error{h.Store.RemoveAccount(id, false)}
+		if had {
+			errs = append(errs, h.Vault.Set(secretName, prev))
+		}
+		return errors.Join(append(errs, h.drainCleanups())...)
+	}
+	if !had {
+		if err := h.Store.OwnSecret(secretName); err != nil {
+			rollback()
+			return store.Account{}, err
+		}
 	}
 	if err := h.Vault.Set(secretName, req.Password); err != nil {
 		return store.Account{}, errors.Join(err, rollback())
@@ -205,7 +220,7 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	if _, err := h.syncLocked(ctx, a); err != nil {
 		return store.Account{}, errors.Join(err, rollback())
 	}
-	if err := h.Store.ClearSeedRemoved(id); err != nil {
+	if err := h.Store.CommitReAdd(id); err != nil {
 		return store.Account{}, errors.Join(err, rollback())
 	}
 	got, _, err := h.Store.Account(id)
@@ -263,6 +278,11 @@ func (h *Hub) Seed(accts []store.Account) error {
 		if gone, err := h.Store.SeedRemoved(a.ID); err != nil {
 			return err
 		} else if gone {
+			continue
+		}
+		if mine, err := h.Store.UserAdded(a.ID); err != nil {
+			return err
+		} else if mine {
 			continue
 		}
 		if err := h.Store.UpsertAccount(a); err != nil {
