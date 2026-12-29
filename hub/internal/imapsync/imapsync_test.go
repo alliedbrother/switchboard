@@ -442,9 +442,14 @@ func TestLargeMailHeaderTransferIsBounded(t *testing.T) {
 	}
 }
 
-// plainCtx hides the standard library's AfterFunc fast path, so context.AfterFunc must park a goroutine
-// per registration: a watcher left behind is then visible as a goroutine.
-type plainCtx struct{ context.Context }
+// plainCtx hides both the standard library's AfterFunc fast path and its parent lookup (Value), so
+// context.AfterFunc must park a goroutine per registration: a watcher left behind is then visible as one.
+type plainCtx struct{ parent context.Context }
+
+func (p plainCtx) Deadline() (time.Time, bool) { return p.parent.Deadline() }
+func (p plainCtx) Done() <-chan struct{}       { return p.parent.Done() }
+func (p plainCtx) Err() error                  { return p.parent.Err() }
+func (plainCtx) Value(any) any                 { return nil }
 
 func goroutinesSettle(t *testing.T, limit int) int {
 	t.Helper()
@@ -465,7 +470,7 @@ func TestSyncLeavesNoWatcherOnALongLivedContext(t *testing.T) {
 	srv.AppendFixtures()
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx := plainCtx{parent}
+	ctx := context.Context(plainCtx{parent})
 	before := runtime.NumGoroutine()
 	for i := 0; i < 20; i++ {
 		if _, err := Sync(ctx, acct, st); err != nil {
