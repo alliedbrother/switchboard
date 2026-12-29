@@ -23,7 +23,7 @@ cp ../deploy/hub.native.example.json /etc/switchboard/hub.json    # edit public_
 Mailboxes are added from the Mac app (Accounts). On Linux the hub keeps each mailbox password in an encrypted vault
 (`secrets.enc`, AES-256-GCM) that only the master key file opens; the key file must be mode 0600. Back the key up
 separately from the data. The admin token lives in the vault too, never in a plain file. On a Mac, a hub whose config
-has no `master_key_file` keeps these secrets in the login Keychain instead (service `switchboard-hub`); set
+has no `master_key_file` keeps these secrets in the login Keychain instead, under a service name made from a random id the hub stores in its data directory (`keychain-id`), so two hubs under one login never share entries; set
 `"secret_backend": "file"` or `"keychain"` to choose explicitly. The Keychain path needs no keygen step.
 
 Other ways to give a password, for seeded accounts in `hub.json` (`password_ref`): `vault:NAME` (set with
@@ -39,11 +39,15 @@ pairing.
 
 Move or back up a hub with `SWITCHBOARD_EXPORT_PASSPHRASE=… switchboard-hub export hub.sbx` and `import hub.sbx` on
 the new hub (passphrase of at least 8 characters). The archive is encrypted and holds mailboxes, their passwords,
-mail and sync positions; paired devices are not carried over, so pair again.
+mail and sync positions; paired devices are not carried over, so pair again. Export refuses an account whose password
+is held outside the vault (`env:`, `file:`, `keychain:`), and import refuses an archive that is inconsistent or that
+clashes with an account the hub already has; a refused or failed import leaves the hub as it was. Both hold the
+hub's lifecycle lock, so they wait for a sync or an account change to finish.
 
 ### Network
 
-Phones and Macs reach the hub over HTTPS. Set `tls_cert` and `tls_key` and give `public_url` the matching
+Without `public_url`, `pair` prints an address only for a loopback `listen` (`http://` or, with `tls_cert`, `https://`);
+for a wildcard or non-loopback address it asks for `public_url`. Phones and Macs reach the hub over HTTPS. Set `tls_cert` and `tls_key` and give `public_url` the matching
 `https://` name; pairing codes carry that address. On Tailscale, `tailscale cert hub.your-tailnet.ts.net` writes a
 certificate and key you can point at (`deploy/hub.tls.example.json`). Plain HTTP is for a loopback address only
 (`deploy/hub.native.example.json`, `deploy/hub.example.json`): the Mac app refuses `http://` to anything else and
