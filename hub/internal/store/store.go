@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS accounts (
   last_sync_at INTEGER NOT NULL DEFAULT 0,
   last_error TEXT NOT NULL DEFAULT ''
 );
+-- Extra copies of a message that another folder already holds: one indexed row, several memberships.
+CREATE TABLE IF NOT EXISTS folder_refs (
+  account TEXT NOT NULL, message_id TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+  live INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (account, folder, uidvalidity, uid)
+);
+CREATE TABLE IF NOT EXISTS seed_removed (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
   account TEXT NOT NULL,
@@ -116,7 +123,23 @@ func (s *Store) AddAccount(a Account) error {
 	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 		return ErrAccountExists
 	}
+	if err == nil {
+		_, err = s.db.Exec(`DELETE FROM seed_removed WHERE id=?`, a.ID)
+	}
 	return err
+}
+
+// MarkSeedRemoved records that the operator removed a config-declared account, so restarting the hub
+// does not bring it back; AddAccount clears the mark.
+func (s *Store) MarkSeedRemoved(id string) error {
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO seed_removed(id) VALUES (?)`, id)
+	return err
+}
+
+func (s *Store) SeedRemoved(id string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM seed_removed WHERE id=?`, id).Scan(&n)
+	return n > 0, err
 }
 
 // UpsertAccount adds the account or updates its connection settings.
@@ -172,7 +195,7 @@ func (s *Store) DeleteAccount(id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`} {
+	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM folder_refs WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
@@ -200,12 +223,10 @@ type Message struct {
 }
 
 // AddMessage stores a message; it reports false when the message was already
-// stored, including when the same Message-ID was synced from another folder.
+// stored. A copy of a stored Message-ID from another folder is kept as a membership of the one indexed
+// message, so resetting either folder later cannot lose mail the other still holds.
 func (s *Store) AddMessage(m Message) (bool, error) {
-	live := 1
-	if m.Staged {
-		live = 0
-	}
+	live := liveFlag(m.Staged)
 	// A sync still running when its account is removed must not put the mail back.
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
 	 (account, folder, uidvalidity, uid, live, message_id, thread_key, conv_id, subject, from_name, from_addr, sent_at, body)
@@ -215,16 +236,26 @@ func (s *Store) AddMessage(m Message) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n, _ := res.RowsAffected(); n > 0 {
+		return true, nil
+	}
+	if m.MessageID == "" {
+		return false, nil
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO folder_refs(account, message_id, folder, uidvalidity, uid, live)
+	 SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM messages WHERE account=? AND message_id=? AND live=?
+	   AND NOT (folder=? AND uidvalidity=? AND uid=?))`,
+		m.Account, m.MessageID, m.Folder, m.UIDValidity, m.UID, live, m.Account, m.MessageID, live, m.Folder, m.UIDValidity, m.UID)
+	return false, err
 }
 
 // ThreadKeyFor returns the thread of an already stored message-id, or "".
 // A staged (rebuilding) message looks among staged mail first, so a rebuild keeps its own threads.
 func (s *Store) ThreadKeyFor(account, messageID string, staged bool) (string, error) {
 	var k string
-	err := s.db.QueryRow(`SELECT thread_key FROM messages WHERE account=? AND message_id=? ORDER BY live = ? DESC LIMIT 1`,
-		account, messageID, liveFlag(staged)).Scan(&k)
+	// Visible lookups never see unfinished rebuild rows; a rebuild looks at its own rows first.
+	err := s.db.QueryRow(`SELECT thread_key FROM messages WHERE account=? AND message_id=? AND (live=1 OR ?=0)
+	 ORDER BY live = ? DESC LIMIT 1`, account, messageID, liveFlag(staged), liveFlag(staged)).Scan(&k)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -261,16 +292,39 @@ func (s *Store) SyncPosition(account, folder string) (validity, lastUID uint32, 
 }
 
 func (s *Store) SetSyncPosition(account, folder string, validity, lastUID uint32) error {
-	_, err := s.db.Exec(`INSERT INTO sync_state(account, folder, uidvalidity, last_uid) VALUES (?,?,?,?)
+	return setPosition(s.db, account, folder, validity, lastUID)
+}
+
+// ErrAccountGone is returned when a sync step reaches an account that was removed meanwhile.
+var ErrAccountGone = errors.New("the account was removed")
+
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// A cursor is written only for an account that exists, so a late sync cannot recreate one.
+func setPosition(x execer, account, folder string, validity, lastUID uint32) error {
+	res, err := x.Exec(`INSERT INTO sync_state(account, folder, uidvalidity, last_uid)
+	 SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?)
 	 ON CONFLICT(account, folder) DO UPDATE SET uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid`,
-		account, folder, validity, lastUID)
-	return err
+		account, folder, validity, lastUID, account)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAccountGone
+	}
+	return nil
 }
 
 // BeginRebuild discards leftovers of an earlier failed rebuild of a folder.
 func (s *Store) BeginRebuild(account, folder string) error {
-	_, err := s.db.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=0`, account, folder)
-	return err
+	for _, q := range []string{`DELETE FROM messages WHERE account=? AND folder=? AND live=0`, `DELETE FROM folder_refs WHERE account=? AND folder=? AND live=0`} {
+		if _, err := s.db.Exec(q, account, folder); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CommitRebuild replaces the folder's live mail with the staged mail and moves
@@ -281,21 +335,68 @@ func (s *Store) CommitRebuild(account, folder string, validity, lastUID uint32) 
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=1`, account, folder); err != nil {
+
+	// A message this folder held that another folder also holds moves to that folder instead of vanishing.
+	type move struct {
+		id               int64
+		folder           string
+		uidvalidity, uid uint32
+	}
+	var moves []move
+	rows, err := tx.Query(`SELECT m.id, r.folder, r.uidvalidity, r.uid FROM messages m
+	 JOIN folder_refs r ON r.account=m.account AND r.message_id=m.message_id AND r.live=1 AND r.folder != m.folder
+	 WHERE m.account=? AND m.folder=? AND m.live=1 AND m.message_id != ''
+	 AND r.rowid = (SELECT MIN(r2.rowid) FROM folder_refs r2 WHERE r2.account=m.account AND r2.message_id=m.message_id AND r2.live=1 AND r2.folder != m.folder)`,
+		account, folder)
+	if err != nil {
 		return err
 	}
-	// A staged copy of a message that another folder already holds live would collide with it, which
-	// would fail every later rebuild of this folder; the other folder keeps the one stored copy.
+	for rows.Next() {
+		var mv move
+		if err := rows.Scan(&mv.id, &mv.folder, &mv.uidvalidity, &mv.uid); err != nil {
+			rows.Close()
+			return err
+		}
+		moves = append(moves, mv)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, mv := range moves {
+		if _, err := tx.Exec(`DELETE FROM folder_refs WHERE account=? AND folder=? AND uidvalidity=? AND uid=?`, account, mv.folder, mv.uidvalidity, mv.uid); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE messages SET folder=?, uidvalidity=?, uid=? WHERE id=?`, mv.folder, mv.uidvalidity, mv.uid, mv.id); err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{
+		`DELETE FROM messages WHERE account=? AND folder=? AND live=1`,
+		`DELETE FROM folder_refs WHERE account=? AND folder=? AND live=1`,
+	} {
+		if _, err := tx.Exec(q, account, folder); err != nil {
+			return err
+		}
+	}
+	// A rebuilt copy of a message another folder holds live becomes a membership of that message.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO folder_refs(account, message_id, folder, uidvalidity, uid, live)
+	 SELECT account, message_id, folder, uidvalidity, uid, 1 FROM messages
+	 WHERE account=? AND folder=? AND live=0 AND message_id != ''
+	 AND message_id IN (SELECT message_id FROM messages WHERE account=? AND live=1)`, account, folder, account); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=0 AND message_id != ''
 	 AND message_id IN (SELECT message_id FROM messages WHERE account=? AND live=1)`, account, folder, account); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE folder_refs SET live=1 WHERE account=? AND folder=? AND live=0`, account, folder); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE messages SET live=1 WHERE account=? AND folder=? AND live=0`, account, folder); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO sync_state(account, folder, uidvalidity, last_uid) VALUES (?,?,?,?)
-	 ON CONFLICT(account, folder) DO UPDATE SET uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid`,
-		account, folder, validity, lastUID); err != nil {
+	if err := setPosition(tx, account, folder, validity, lastUID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -344,16 +445,31 @@ SELECT m.account, m.thread_key,
      WHERE p.account=m.account AND p.thread_key=m.thread_key AND p.live=1 GROUP BY n ORDER BY MIN(p.sent_at), MIN(p.id)))
 FROM messages m WHERE m.live=1 `
 
-func (s *Store) accountNames() map[string]string {
+// queryer is what a connection and a read transaction both offer.
+type queryer interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func accountNames(q queryer) map[string]string {
 	out := map[string]string{}
-	as, _ := s.Accounts()
-	for _, a := range as {
-		out[a.ID] = a.Name
+	rows, err := q.Query(`SELECT id, name FROM accounts`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if rows.Scan(&id, &name) == nil {
+			out[id] = name
+		}
 	}
 	return out
 }
 
-func (s *Store) scanConv(rows *sql.Rows) ([]Conversation, error) {
+func (s *Store) scanConv(rows *sql.Rows) ([]Conversation, error) { return scanConv(s.db, rows) }
+
+func scanConv(q queryer, rows *sql.Rows) ([]Conversation, error) {
 	out := []Conversation{}
 	for rows.Next() {
 		var c Conversation
@@ -375,7 +491,7 @@ func (s *Store) scanConv(rows *sql.Rows) ([]Conversation, error) {
 	if err != nil {
 		return nil, err
 	}
-	names := s.accountNames()
+	names := accountNames(q)
 	for i := range out {
 		if out[i].Account = names[out[i].AccountID]; out[i].Account == "" {
 			out[i].Account = out[i].AccountID
@@ -452,7 +568,14 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 	// rank order and the first (best) one of each conversation is kept until
 	// `limit` conversations are found; the limit never hides a conversation
 	// behind many matches of another.
-	rows, err := s.db.Query(`SELECT m.id, m.account, m.thread_key
+	// One read transaction, so a rebuild, removal or thread merge between the ranked read and the
+	// snippet and conversation reads cannot make a hit vanish or fail.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT m.id, m.account, m.thread_key
 	   FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
 	   WHERE messages_fts MATCH ? AND m.live=1 ORDER BY bm25(messages_fts)`, fq)
 	if err != nil {
@@ -483,14 +606,14 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 	rows.Close()
 	out := []SearchHit{}
 	for _, h := range hits {
-		if err := s.db.QueryRow(`SELECT snippet(messages_fts, -1, '[', ']', '…', 12) FROM messages_fts WHERE messages_fts MATCH ? AND rowid=?`, fq, h.id).Scan(&h.snip); err != nil {
+		if err := tx.QueryRow(`SELECT snippet(messages_fts, -1, '[', ']', '…', 12) FROM messages_fts WHERE messages_fts MATCH ? AND rowid=?`, fq, h.id).Scan(&h.snip); err != nil {
 			return nil, err
 		}
-		cr, err := s.db.Query(convSelect+`AND m.account=? AND m.thread_key=? GROUP BY m.account, m.thread_key`, h.account, h.thread)
+		cr, err := tx.Query(convSelect+`AND m.account=? AND m.thread_key=? GROUP BY m.account, m.thread_key`, h.account, h.thread)
 		if err != nil {
 			return nil, err
 		}
-		cs, err := s.scanConv(cr)
+		cs, err := scanConv(tx, cr)
 		if err != nil {
 			return nil, err
 		}

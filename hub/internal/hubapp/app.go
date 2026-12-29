@@ -29,7 +29,11 @@ type App struct {
 
 // Open prepares the store and vault. The vault is required: it holds account
 // passwords and the admin token, so none of them sit in plaintext.
-func Open(cfg *config.Config) (*App, error) {
+func Open(cfg *config.Config) (*App, error) { return OpenWith(cfg, false) }
+
+// OpenWith with lenient set skips the start-up credential check, so `switchboard-hub secret` can create
+// the credential a declared account is missing.
+func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -53,9 +57,11 @@ func Open(cfg *config.Config) (*App, error) {
 		st.Close()
 		return nil, err
 	}
-	if err := h.CheckSecrets(); err != nil {
-		st.Close()
-		return nil, err
+	if !lenient {
+		if err := h.CheckSecrets(); err != nil {
+			st.Close()
+			return nil, err
+		}
 	}
 	admin, ok, err := v.Get("admin-token")
 	if err == nil && !ok {

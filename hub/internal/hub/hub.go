@@ -93,10 +93,16 @@ func (h *Hub) connectorFor(a store.Account) (connector.Connector, error) {
 }
 
 // SyncAccount syncs one account and records the outcome on it.
+// It reads the account again under the lock, so work queued before a removal or a re-add syncs the
+// account as it is now, or nothing if it is gone.
 func (h *Hub) SyncAccount(ctx context.Context, a store.Account) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.syncLocked(ctx, a)
+	cur, ok, err := h.Store.Account(a.ID)
+	if err != nil || !ok {
+		return 0, err
+	}
+	return h.syncLocked(ctx, cur)
 }
 
 func (h *Hub) syncLocked(ctx context.Context, a store.Account) (int, error) {
@@ -140,6 +146,8 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	if h.Vault == nil {
 		return store.Account{}, ErrInvalid{"adding accounts needs the encrypted vault (master_key_file)"}
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	id := store.AccountID(req.Addr, req.User)
 	a := store.Account{ID: id, Name: req.Name, Kind: "imap", Addr: req.Addr, Security: req.Security, User: req.User,
 		Folders: req.Folders, SecretName: "vault:imap-" + id}
@@ -151,7 +159,7 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 		rollback()
 		return store.Account{}, err
 	}
-	if _, err := h.SyncAccount(ctx, a); err != nil {
+	if _, err := h.syncLocked(ctx, a); err != nil {
 		rollback()
 		return store.Account{}, err
 	}
@@ -159,7 +167,11 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	return got, err
 }
 
+// RemoveAccount waits for a running sync, deletes the mail and cursors, and deletes the credential only
+// when the hub created it for this account; a config-declared credential is the operator's to manage.
 func (h *Hub) RemoveAccount(id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	a, ok, err := h.Store.Account(id)
 	if err != nil || !ok {
 		return err
@@ -167,15 +179,25 @@ func (h *Hub) RemoveAccount(id string) error {
 	if err := h.Store.DeleteAccount(id); err != nil {
 		return err
 	}
-	if h.Vault != nil && strings.HasPrefix(a.SecretName, "vault:") {
-		return h.Vault.Delete(strings.TrimPrefix(a.SecretName, "vault:"))
+	if err := h.Store.MarkSeedRemoved(id); err != nil {
+		return err
+	}
+	if own := "vault:imap-" + id; h.Vault != nil && a.SecretName == own {
+		return h.Vault.Delete("imap-" + id)
 	}
 	return nil
 }
 
-// Seed adds or updates accounts declared in the config file.
+// Seed adds or updates accounts declared in the config file, except those the operator removed.
 func (h *Hub) Seed(accts []store.Account) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	for _, a := range accts {
+		if gone, err := h.Store.SeedRemoved(a.ID); err != nil {
+			return err
+		} else if gone {
+			continue
+		}
 		if err := h.Store.UpsertAccount(a); err != nil {
 			return err
 		}

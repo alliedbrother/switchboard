@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,9 +32,12 @@ type Config struct {
 	MasterKeyFile string `json:"master_key_file"`
 	VaultPath     string `json:"vault_path"`
 	// AllowPlaintextSecrets lets env: and file: references hold passwords. For disposable tests and demos only.
-	AllowPlaintextSecrets bool            `json:"allow_plaintext_secrets"`
-	SyncInterval          string          `json:"sync_interval"`
-	Accounts              []AccountConfig `json:"accounts"`
+	AllowPlaintextSecrets bool `json:"allow_plaintext_secrets"`
+	// AllowInsecureIMAP lets a declared account use security "none" toward a server that is not on this machine.
+	// For disposable test servers on a private container network only.
+	AllowInsecureIMAP bool            `json:"allow_insecure_imap"`
+	SyncInterval      string          `json:"sync_interval"`
+	Accounts          []AccountConfig `json:"accounts"`
 }
 
 func Load(path string) (*Config, error) {
@@ -74,6 +78,19 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("config: duplicate account name %q", a.Name)
 		}
 		seen[a.Name] = true
+		switch a.Security {
+		case "", "tls", "starttls":
+		case "none":
+			host, _, err := net.SplitHostPort(a.Addr)
+			ip := net.ParseIP(host)
+			if err != nil || (host != "localhost" && (ip == nil || !ip.IsLoopback())) {
+				if !c.AllowInsecureIMAP {
+					return nil, fmt.Errorf("config: account %q uses unencrypted IMAP to a server that is not on this machine; use tls or starttls", a.Name)
+				}
+			}
+		default:
+			return nil, fmt.Errorf("config: account %q: security must be tls, starttls or none", a.Name)
+		}
 	}
 	return &c, nil
 }

@@ -1,11 +1,16 @@
 package imapsync
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
+	"io"
+	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/switchboard-app/switchboard/hub/internal/store"
@@ -230,26 +235,102 @@ func TestWrongPasswordIsAuthErrorAndStoresNothing(t *testing.T) {
 	}
 }
 
-// Intent (finding "imap-batch-memory"): a message larger than the raw limit is still indexed, from its first 256 KiB
-// only, and does not stop the batch around it.
-func TestOversizedMessageIsIndexedFromItsHead(t *testing.T) {
+// countingProxy forwards to target and counts the bytes the server sends back, so a test can see what a
+// sync actually transfers.
+func countingProxy(t *testing.T, target string) (string, *atomic.Int64) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var n atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go io.Copy(up, c)
+				io.Copy(countWriter{c, &n}, up)
+			}()
+		}
+	}()
+	return ln.Addr().String(), &n
+}
+
+type countWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (c countWriter) Write(p []byte) (int, error) { c.n.Add(int64(len(p))); return c.w.Write(p) }
+
+func bigMail(subject, id string, body string) []byte {
+	return []byte("From: Big <big@example.net>\r\nTo: u@example.org\r\nSubject: " + subject + "\r\nMessage-ID: <" + id + ">\r\nDate: Mon, 14 Dec 2026 09:00:00 +0000\r\n" + body)
+}
+
+// Intent (finding "imap-large-mail-compatibility"): a mail with a multi-megabyte attachment is indexed from
+// its text part, its attachment is never transferred, and the mail after it still syncs.
+func TestLargeMailIsReadFromItsTextPartWithoutItsAttachment(t *testing.T) {
 	srv, st, acct, _ := setup(t)
-	filler := strings.Repeat("filler words go here. ", 20000) // about 440 KB, past the stored-body limit
-	body := "pelican " + filler + " lighthouse " + filler + filler + filler
-	raw := "From: Big <big@example.net>\r\nTo: u@example.org\r\nSubject: Large attachment text\r\nMessage-ID: <big@example.net>\r\nDate: Mon, 14 Dec 2026 09:00:00 +0000\r\n\r\n" + body + "\r\n"
-	if len(raw) <= maxRaw {
-		t.Fatalf("test message is %d bytes, not above the %d limit", len(raw), maxRaw)
+	attachment := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("ATTACHMENTBYTES"), 250000)) // ~5 MB encoded
+	body := "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain; charset=utf-8\r\n\r\npelican in the text part\r\n" +
+		"--XX\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\n" + attachment + "\r\n--XX--\r\n"
+	srv.Append(bigMail("Large attachment", "big1@example.net", body))
+	srv.Append(bigMail("After the big one", "small@example.net", "\r\nlater body\r\n"))
+	proxy, sent := countingProxy(t, acct.Addr)
+	acct.Addr = proxy
+	if n := sync(t, acct, st); n != 2 {
+		t.Fatalf("added %d messages, want both", n)
 	}
-	srv.Append([]byte(raw))
-	srv.AppendFixtures()
-	if n := sync(t, acct, st); n != 7 {
-		t.Fatalf("added %d messages, want 7", n)
+	if hits, _ := st.Search("pelican", 10); len(hits) != 1 {
+		t.Errorf("text part not indexed: %d hits", len(hits))
 	}
-	hits, err := st.Search("pelican", 10)
-	if err != nil || len(hits) != 1 {
-		t.Fatalf("search for a word in the head: %d hits, err %v", len(hits), err)
+	if hits, _ := st.Search("later", 10); len(hits) != 1 {
+		t.Errorf("the mail after the large one was not synced")
+	}
+	if got := sent.Load(); got > maxRaw {
+		t.Errorf("server sent %d bytes for a sync whose text is tiny; the attachment was transferred", got)
+	}
+}
+
+// A large single-part text has no part small enough to read without a partial fetch, so it is kept by its
+// headers alone, stays findable by subject, and the next mail still syncs.
+func TestLargeSinglePartMailIsKeptByItsHeaders(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.Append(bigMail("Findable large subject", "big2@example.net", "\r\n"+strings.Repeat("filler words go here. ", 80000)+"\r\n"))
+	srv.Append(bigMail("Next", "next@example.net", "\r\nnext body\r\n"))
+	proxy, sent := countingProxy(t, acct.Addr)
+	acct.Addr = proxy
+	if n := sync(t, acct, st); n != 2 {
+		t.Fatalf("added %d, want 2", n)
+	}
+	if hits, _ := st.Search("findable", 10); len(hits) != 1 {
+		t.Errorf("large mail is not findable by subject")
+	}
+	if got := sent.Load(); got > maxRaw {
+		t.Errorf("server sent %d bytes; the large body was transferred", got)
+	}
+}
+
+// The stored text of an ordinary message is capped at maxBody.
+func TestStoredTextIsCapped(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	filler := strings.Repeat("filler words go here. ", 20000) // about 440 KB, under maxRaw and over maxBody
+	srv.Append(bigMail("Cap", "cap@example.net", "\r\npelican "+filler+" lighthouse\r\n"))
+	sync(t, acct, st)
+	if hits, _ := st.Search("pelican", 10); len(hits) != 1 {
+		t.Error("head of the text not stored")
 	}
 	if hits, _ := st.Search("lighthouse", 10); len(hits) != 0 {
-		t.Errorf("a word past the stored head was found; the body was not bounded")
+		t.Error("text past the stored cap was indexed")
 	}
 }

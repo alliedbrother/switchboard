@@ -409,3 +409,96 @@ func TestRebuildLeavesLiveThreadsAndToleratesACopyInAnotherFolder(t *testing.T) 
 		t.Errorf("count = %d after commit, want root and reply once each", n)
 	}
 }
+
+// Intent (finding "uid-rebuild-isolation-and-dedup"): a message held in two folders is indexed once,
+// and resetting the folder that happens to hold the indexed row keeps the message while the other holds it.
+func TestSuccessiveFolderResetsKeepMailTheOtherFolderStillHolds(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	inbox := msg(1, "T", "Plan", "unique pelican text", time.Now())
+	inbox.MessageID = "m@x"
+	archive := inbox
+	archive.Folder, archive.UID = "Archive", 9
+	s.AddMessage(inbox)
+	if ok, _ := s.AddMessage(archive); ok {
+		t.Fatal("the Archive copy was indexed a second time")
+	}
+	if n, _ := s.MessageCount(); n != 1 || s.ftsRows(t) != 1 {
+		t.Fatalf("rows = %d, fts = %d, want one indexed message", n, s.ftsRows(t))
+	}
+	reset := func(folder string) {
+		t.Helper()
+		if err := s.BeginRebuild("acct1", folder); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CommitRebuild("acct1", folder, 2, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset("INBOX") // the folder holding the indexed row loses its mail; Archive still has the message
+	if hits, _ := s.Search("pelican", 10); len(hits) != 1 {
+		t.Fatalf("after resetting INBOX the message left the index: %d hits", len(hits))
+	}
+	reset("Archive") // now nothing holds it
+	if hits, _ := s.Search("pelican", 10); len(hits) != 0 || s.ftsRows(t) != 0 {
+		t.Errorf("after resetting both folders: %d hits, %d fts rows", len(hits), s.ftsRows(t))
+	}
+}
+
+// Intent (finding "account-removal-sync-race"): a late sync step cannot recreate a removed account's cursor.
+func TestRemovedAccountCannotGainACursorBack(t *testing.T) {
+	s := seeded(t)
+	s.DeleteAccount("acct1")
+	if err := s.SetSyncPosition("acct1", "INBOX", 1, 5); !errors.Is(err, ErrAccountGone) {
+		t.Errorf("SetSyncPosition after removal = %v, want ErrAccountGone", err)
+	}
+	if err := s.CommitRebuild("acct1", "INBOX", 1, 5); !errors.Is(err, ErrAccountGone) {
+		t.Errorf("CommitRebuild after removal = %v, want ErrAccountGone", err)
+	}
+	if _, last, _ := s.SyncPosition("acct1", "INBOX"); last != 0 {
+		t.Errorf("cursor came back: %d", last)
+	}
+}
+
+// Intent (same finding): visible lookups never see unfinished rebuild rows.
+func TestVisibleThreadLookupIgnoresStagedRows(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	staged := msg(1, "STAGEDKEY", "Re: x", "b", time.Now())
+	staged.MessageID, staged.Staged, staged.UIDValidity = "s@x", true, 2
+	s.AddMessage(staged)
+	if k, _ := s.ThreadKeyFor("acct1", "s@x", false); k != "" {
+		t.Errorf("a visible lookup found staged thread %q", k)
+	}
+	if k, _ := s.ThreadKeyFor("acct1", "s@x", true); k != "STAGEDKEY" {
+		t.Errorf("a rebuild lookup = %q, want its own staged thread", k)
+	}
+}
+
+// Intent (finding "search-reads-one-snapshot"): while a folder is rebuilt over and over, a search for
+// mail that is always present never errors and never loses its hit.
+func TestSearchStaysWholeWhileAFolderIsRebuilt(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	base := msg(1, "T", "Pelican plan", "pelican body", time.Now())
+	s.AddMessage(base)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for v := uint32(2); v < 60; v++ {
+			s.BeginRebuild("acct1", "INBOX")
+			m := base
+			m.UIDValidity, m.Staged = v, true
+			s.AddMessage(m)
+			s.CommitRebuild("acct1", "INBOX", v, 1)
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		hits, err := s.Search("pelican", 10)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("search during rebuild: %d hits, err %v", len(hits), err)
+		}
+	}
+}

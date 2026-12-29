@@ -68,7 +68,7 @@ func run(cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	app, err := hubapp.Open(cfg)
+	app, err := hubapp.OpenWith(cfg, cmd == "secret")
 	if err != nil {
 		return err
 	}

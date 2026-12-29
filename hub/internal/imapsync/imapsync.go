@@ -6,6 +6,8 @@
 package imapsync
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -22,6 +24,7 @@ import (
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
+	"github.com/emersion/go-message/textproto"
 
 	"github.com/switchboard-app/switchboard/hub/internal/connector"
 	"github.com/switchboard-app/switchboard/hub/internal/store"
@@ -197,9 +200,10 @@ func syncFolder(ctx context.Context, c *imapclient.Client, a Account, folder str
 	return added, finish(maxUID)
 }
 
-// fetchBodies reads a batch without setting \Seen. Sizes come first so that only a message larger than
-// maxRaw is requested as a partial body; a whole-message fetch is used otherwise because some servers
-// (GreenMail) answer a partial fetch in a form the client cannot parse.
+// fetchBodies reads a batch without setting \Seen. Sizes come first: ordinary messages are fetched whole,
+// and a message larger than maxRaw is read as its headers plus its first text part, never as a partial
+// body (some servers, GreenMail among them, answer a partial fetch in a form the client cannot parse)
+// and never with its attachments.
 func fetchBodies(c *imapclient.Client, uids []imap.UID) ([]*imapclient.FetchMessageBuffer, error) {
 	var all imap.UIDSet
 	for _, u := range uids {
@@ -209,33 +213,115 @@ func fetchBodies(c *imapclient.Client, uids []imap.UID) ([]*imapclient.FetchMess
 	if err != nil {
 		return nil, err
 	}
-	var small, large imap.UIDSet
-	nl := 0
+	var small imap.UIDSet
+	var large []imap.UID
 	for _, s := range sizes {
 		if s.RFC822Size > maxRaw {
-			large.AddNum(s.UID)
-			nl++
+			large = append(large, s.UID)
 		} else {
 			small.AddNum(s.UID)
 		}
 	}
 	var out []*imapclient.FetchMessageBuffer
-	if len(sizes) > nl {
+	if len(large) < len(sizes) {
 		got, err := c.Fetch(small, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Peek: true}}}).Collect()
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, got...)
 	}
-	if nl > 0 {
-		part := &imap.FetchItemBodySection{Peek: true, Partial: &imap.SectionPartial{Offset: 0, Size: maxRaw}}
-		got, err := c.Fetch(large, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{part}}).Collect()
+	for _, u := range large {
+		b, err := fetchHead(c, u)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, got...)
+		out = append(out, b)
 	}
 	return out, nil
+}
+
+func sectionBytes(b *imapclient.FetchMessageBuffer) []byte {
+	if len(b.BodySection) == 0 {
+		return nil
+	}
+	return b.BodySection[0].Bytes
+}
+
+// fetchHead builds a message from a large one's headers and its first readable text part.
+func fetchHead(c *imapclient.Client, uid imap.UID) (*imapclient.FetchMessageBuffer, error) {
+	var one imap.UIDSet
+	one.AddNum(uid)
+	st, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodyStructure: &imap.FetchItemBodyStructure{}}).Collect()
+	if err != nil || len(st) == 0 {
+		return nil, fmt.Errorf("uid %d: body structure: %v", uid, err)
+	}
+	hd, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Specifier: imap.PartSpecifierHeader, Peek: true}}}).Collect()
+	if err != nil || len(hd) == 0 {
+		return nil, fmt.Errorf("uid %d: header: %v", uid, err)
+	}
+	header, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(sectionBytes(hd[0]))))
+	if err != nil {
+		return &imapclient.FetchMessageBuffer{UID: uid}, nil // unreadable headers: skipped as malformed
+	}
+	path, part := firstTextPart(st[0].BodyStructure)
+	var text []byte
+	if part != nil && part.Size <= maxRaw {
+		sec := &imap.FetchItemBodySection{Part: path, Peek: true}
+		got, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{sec}}).Collect()
+		if err != nil || len(got) == 0 {
+			return nil, fmt.Errorf("uid %d: text part: %v", uid, err)
+		}
+		text = sectionBytes(got[0])
+	}
+	for _, k := range []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition", "Mime-Version"} {
+		header.Del(k)
+	}
+	if part != nil && text != nil {
+		ct := part.Type + "/" + part.Subtype
+		if cs := part.Params["charset"]; cs != "" {
+			ct += "; charset=" + cs
+		}
+		header.Set("Content-Type", ct)
+		if part.Encoding != "" {
+			header.Set("Content-Transfer-Encoding", part.Encoding)
+		}
+	}
+	var raw bytes.Buffer
+	if err := textproto.WriteHeader(&raw, header); err != nil {
+		return nil, err
+	}
+	raw.Write(text)
+	return &imapclient.FetchMessageBuffer{UID: uid, BodySection: []imapclient.FetchBodySectionBuffer{{Bytes: raw.Bytes()}}}, nil
+}
+
+// firstTextPart finds the first text/plain part, else the first text/html part, and its section path.
+func firstTextPart(bs imap.BodyStructure) ([]int, *imap.BodyStructureSinglePart) {
+	var plainPath, htmlPath []int
+	var plain, htmlPart *imap.BodyStructureSinglePart
+	if bs == nil {
+		return nil, nil
+	}
+	bs.Walk(func(path []int, p imap.BodyStructure) bool {
+		sp, ok := p.(*imap.BodyStructureSinglePart)
+		if !ok || !strings.EqualFold(sp.Type, "text") {
+			return true
+		}
+		switch strings.ToLower(sp.Subtype) {
+		case "plain":
+			if plain == nil {
+				plain, plainPath = sp, append([]int(nil), path...)
+			}
+		case "html":
+			if htmlPart == nil {
+				htmlPart, htmlPath = sp, append([]int(nil), path...)
+			}
+		}
+		return true
+	})
+	if plain != nil {
+		return plainPath, plain
+	}
+	return htmlPath, htmlPart
 }
 
 // file stores the message under its thread and merges provisional threads of
