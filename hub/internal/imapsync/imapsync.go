@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"html"
 	"io"
 	"regexp"
@@ -59,17 +60,45 @@ func (c Connector) Sync(ctx context.Context, st *store.Store) (int, error) {
 	return Sync(ctx, c.Acct, st)
 }
 
-func dial(a Account) (*imapclient.Client, error) {
+// dial opens the connection under ctx: ending ctx closes the socket, so a server that accepts and then
+// stays silent cannot hold a sync (and the lock around it) for the library's own connect timeout.
+func dial(ctx context.Context, a Account) (*imapclient.Client, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", a.Addr)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	opts := &imapclient.Options{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	var c *imapclient.Client
 	switch a.Security {
 	case "tls", "":
-		return imapclient.DialTLS(a.Addr, opts)
+		opts.TLSConfig.ServerName = hostOf(a.Addr)
+		tc := tls.Client(conn, opts.TLSConfig)
+		if err = tc.HandshakeContext(ctx); err == nil {
+			c = imapclient.New(tc, opts)
+		}
 	case "starttls":
-		return imapclient.DialStartTLS(a.Addr, opts)
+		c, err = imapclient.NewStartTLS(conn, opts)
 	case "none":
-		return imapclient.DialInsecure(a.Addr, opts)
+		c = imapclient.New(conn, opts)
+	default:
+		err = fmt.Errorf("unknown security %q", a.Security)
 	}
-	return nil, fmt.Errorf("unknown security %q", a.Security)
+	if err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func hostOf(addr string) string {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return h
 }
 
 // AuthError marks a rejected login, so apps can tell a wrong password from an empty mailbox.
@@ -82,7 +111,7 @@ func (e *AuthError) Unwrap() error { return e.Err }
 // reports how many were added. A failing folder stops the sync with its error;
 // its position stays at the last message that was stored.
 func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
-	c, err := dial(a)
+	c, err := dial(ctx, a)
 	if err != nil {
 		return 0, fmt.Errorf("connect %s: %w", a.Addr, err)
 	}

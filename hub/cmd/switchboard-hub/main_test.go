@@ -110,3 +110,37 @@ func TestSyncReportsARejectedLoginAndReadsMailWithAGoodOne(t *testing.T) {
 		}
 	}
 }
+
+// Intent (finding "seeded-account-lifecycle"): the secret command can create the credential a declared
+// account is missing, so a hub that refuses to start for it can be repaired without editing the config.
+func TestSecretCommandProvisionsTheCredentialADeclaredAccountIsMissing(t *testing.T) {
+	cfgPath, _ := setup(t)
+	var c map[string]any
+	b, _ := os.ReadFile(cfgPath)
+	json.Unmarshal(b, &c)
+	c["accounts"] = []map[string]any{{"name": "personal", "addr": "127.0.0.1:1", "security": "none", "user": "u", "password_ref": "vault:imap-personal"}}
+	b, _ = json.Marshal(c)
+	os.WriteFile(cfgPath, b, 0o600)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app, err := hubapp.Open(cfg); err == nil {
+		app.Close()
+		t.Fatal("hub started although the declared account has no credential")
+	}
+	stdin := os.Stdin
+	r, w, _ := os.Pipe()
+	w.WriteString("a-password\n")
+	w.Close()
+	os.Stdin = r
+	defer func() { os.Stdin = stdin }()
+	if err := run("secret", []string{"-config", cfgPath, "imap-personal"}); err != nil {
+		t.Fatalf("secret: %v", err)
+	}
+	app, err := hubapp.Open(cfg)
+	if err != nil {
+		t.Fatalf("hub still refuses to start after the credential was created: %v", err)
+	}
+	app.Close()
+}

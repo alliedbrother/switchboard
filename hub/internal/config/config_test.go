@@ -49,3 +49,27 @@ func TestLoadRejectsBrokenConfigs(t *testing.T) {
 		}
 	}
 }
+
+// Intent (finding "hub-transport-defaults"): a declared account may use unencrypted IMAP only toward this
+// machine, unless the operator says so in the config.
+func TestDeclaredAccountsNeedEncryptedIMAPUnlessLoopbackOrAllowed(t *testing.T) {
+	acct := func(addr, security string) string {
+		return `"accounts":[{"name":"a","addr":"` + addr + `","security":"` + security + `","user":"u","password_ref":"vault:X"}]`
+	}
+	for name, tc := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"remote cleartext":          {`{"data_dir":"/d",` + acct("mail.example.org:143", "none") + `}`, false},
+		"remote cleartext, allowed": {`{"data_dir":"/d","allow_insecure_imap":true,` + acct("mail.example.org:143", "none") + `}`, true},
+		"loopback cleartext":        {`{"data_dir":"/d",` + acct("127.0.0.1:143", "none") + `}`, true},
+		"remote starttls":           {`{"data_dir":"/d",` + acct("mail.example.org:143", "starttls") + `}`, true},
+		"remote tls by default":     {`{"data_dir":"/d","accounts":[{"name":"a","addr":"mail.example.org:993","user":"u","password_ref":"vault:X"}]}`, true},
+		"unknown security":          {`{"data_dir":"/d",` + acct("mail.example.org:993", "ssl") + `}`, false},
+	} {
+		_, err := Load(write(t, tc.body))
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, tc.ok)
+		}
+	}
+}

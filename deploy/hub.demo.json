@@ -3,6 +3,7 @@
   "data_dir": "/data",
   "master_key_file": "/data/master.key",
   "allow_plaintext_secrets": true,
+  "allow_insecure_imap": true,
   "sync_interval": "30s",
   "accounts": [
     {
