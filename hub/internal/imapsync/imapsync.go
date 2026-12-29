@@ -68,11 +68,11 @@ func (c Connector) Sync(ctx context.Context, st *store.Store) (int, error) {
 
 // dial opens the connection under ctx: ending ctx closes the socket, so a server that accepts and then
 // stays silent cannot hold a sync (and the lock around it) for the library's own connect timeout.
-func dial(ctx context.Context, a Account) (*imapclient.Client, error) {
+func dial(ctx context.Context, a Account) (*imapclient.Client, func(), error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", a.Addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	opts := &imapclient.Options{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
@@ -94,9 +94,9 @@ func dial(ctx context.Context, a Account) (*imapclient.Client, error) {
 	if err != nil {
 		stop()
 		conn.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return c, nil
+	return c, func() { stop() }, nil
 }
 
 func hostOf(addr string) string {
@@ -117,10 +117,13 @@ func (e *AuthError) Unwrap() error { return e.Err }
 // reports how many were added. A failing folder stops the sync with its error;
 // its position stays at the last message that was stored.
 func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
-	c, err := dial(ctx, a)
+	c, detach, err := dial(ctx, a)
 	if err != nil {
 		return 0, fmt.Errorf("connect %s: %w", a.Addr, err)
 	}
+	// Cancellation closes the socket while Sync runs; once it returns, the watcher must not outlive it
+	// on a context that lives on (a daemon's own).
+	defer detach()
 	defer c.Close()
 	if err := c.Login(a.User, a.Password).Wait(); err != nil {
 		return 0, &AuthError{err}

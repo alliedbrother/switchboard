@@ -11,9 +11,11 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/switchboard-app/switchboard/hub/internal/store"
 	"github.com/switchboard-app/switchboard/hub/internal/testmail"
@@ -437,5 +439,77 @@ func TestLargeMailHeaderTransferIsBounded(t *testing.T) {
 	}
 	if got := sent.Load(); got > 100_000 {
 		t.Errorf("server sent %d bytes; the 600 KB header block was transferred", got)
+	}
+}
+
+// plainCtx hides the standard library's AfterFunc fast path, so context.AfterFunc must park a goroutine
+// per registration: a watcher left behind is then visible as a goroutine.
+type plainCtx struct{ context.Context }
+
+func goroutinesSettle(t *testing.T, limit int) int {
+	t.Helper()
+	n := 0
+	for i := 0; i < 50; i++ {
+		if n = runtime.NumGoroutine(); n <= limit {
+			return n
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return n
+}
+
+// Intent (finding "imap-sync-cancel-cleanup"): a sync on a context that lives on does not leave a watcher
+// behind when it returns, whether it completes normally or fails.
+func TestSyncLeavesNoWatcherOnALongLivedContext(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.AppendFixtures()
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := plainCtx{parent}
+	before := runtime.NumGoroutine()
+	for i := 0; i < 20; i++ {
+		if _, err := Sync(ctx, acct, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad := acct
+	bad.Password = "wrong"
+	for i := 0; i < 5; i++ {
+		Sync(ctx, bad, st)
+	}
+	if after := goroutinesSettle(t, before+3); after > before+3 {
+		t.Errorf("goroutines grew from %d to %d across 25 syncs", before, after)
+	}
+}
+
+// Intent (finding "imap-sync-cancel-cleanup"): cancelling still closes the socket of a sync stuck on a
+// server that never answers.
+func TestCancellationStillClosesAStuckConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			defer c.Close()
+			io.Copy(io.Discard, c)
+		}
+	}()
+	_, st, acct, _ := setup(t)
+	acct.Addr = ln.Addr().String()
+	ctx, cancel := context.WithCancel(plainCtx{context.Background()})
+	done := make(chan error, 1)
+	go func() { _, err := Sync(ctx, acct, st); done <- err }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("sync of a silent server succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled sync did not return: the socket was not closed")
 	}
 }
