@@ -1,5 +1,6 @@
 {
   "listen": "0.0.0.0:8443",
+  "public_url": "http://localhost:8443",
   "data_dir": "/data",
   "master_key_file": "/data/master.key",
   "allow_plaintext_secrets": true,
