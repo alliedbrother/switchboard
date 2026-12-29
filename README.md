@@ -41,8 +41,9 @@ Move or back up a hub with `SWITCHBOARD_EXPORT_PASSPHRASE=… switchboard-hub ex
 the new hub (passphrase of at least 8 characters). The archive is encrypted and holds mailboxes, their passwords,
 mail and sync positions; paired devices are not carried over, so pair again. Export refuses an account whose password
 is held outside the vault (`env:`, `file:`, `keychain:`), and import refuses an archive that is inconsistent or that
-clashes with an account the hub already has; a refused or failed import leaves the hub as it was. Both hold the
-hub's lifecycle lock, so they wait for a sync or an account change to finish.
+clashes with an account or a stored credential the hub already has (it never overwrites one); a refused or failed import leaves the hub as it was. Export, import and
+`switchboard-hub secret` hold the hub's lifecycle lock, so they wait for a sync or an account change to finish, and syncing
+pauses while they run.
 
 ### Network
 
