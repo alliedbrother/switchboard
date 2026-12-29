@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -163,21 +164,30 @@ func pair(app *hubapp.App, qrPath string) error {
 func serve(app *hubapp.App) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ln, err := net.Listen("tcp", app.Cfg.Listen)
+	if err != nil {
+		return err
+	}
+	return serveOn(ctx, app, ln)
+}
+
+// serveOn serves the API on ln over HTTPS when the config names a certificate, plain HTTP otherwise.
+func serveOn(ctx context.Context, app *hubapp.App, ln net.Listener) error {
 	go app.SyncLoop(ctx)
-	srv := &http.Server{Addr: app.Cfg.Listen, ReadHeaderTimeout: 10 * time.Second, Handler: app.Handler()}
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: app.Handler()}
 	go func() {
 		<-ctx.Done()
 		sc, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
 		srv.Shutdown(sc)
 	}()
-	log.Printf("hub listening on %s", app.Cfg.Listen)
+	log.Printf("hub listening on %s", ln.Addr())
 	var err error
 	if app.Cfg.TLSCert != "" {
-		err = srv.ListenAndServeTLS(app.Cfg.TLSCert, app.Cfg.TLSKey)
+		err = srv.ServeTLS(ln, app.Cfg.TLSCert, app.Cfg.TLSKey)
 	} else {
-		log.Printf("warning: no TLS configured; serve only on a private network (Tailscale) or behind a TLS proxy")
-		err = srv.ListenAndServe()
+		log.Printf("warning: no TLS configured; serve only on loopback, or behind a TLS proxy")
+		err = srv.Serve(ln)
 	}
 	if err == http.ErrServerClosed {
 		return nil

@@ -13,7 +13,7 @@ One inbox for all your messages, run by a hub you control. This repository holds
 ```sh
 cd hub
 go build -o switchboard-hub ./cmd/switchboard-hub
-sudo install -d -m 700 /etc/switchboard /var/lib/switchboard      # owned by the account that runs the hub
+sudo install -d -m 700 -o "$(id -un)" -g "$(id -gn)" /etc/switchboard /var/lib/switchboard   # owned by the account that runs the hub
 ./switchboard-hub keygen -out /etc/switchboard/master.key         # the vault's master key, mode 0600
 cp ../deploy/hub.native.example.json /etc/switchboard/hub.json    # edit public_url and paths
 ./switchboard-hub serve -config /etc/switchboard/hub.json
@@ -41,9 +41,15 @@ mail and sync positions; paired devices are not carried over, so pair again.
 
 ### Network
 
-The hub serves HTTPS when `tls_cert` and `tls_key` are set. Without them it serves plain HTTP, which is for a
-loopback, private-network or Tailscale address only. The Mac app refuses plain `http://` to any other address and
+Phones and Macs reach the hub over HTTPS. Set `tls_cert` and `tls_key` and give `public_url` the matching
+`https://` name; pairing codes carry that address. On Tailscale, `tailscale cert hub.your-tailnet.ts.net` writes a
+certificate and key you can point at (`deploy/hub.tls.example.json`). Plain HTTP is for a loopback address only
+(`deploy/hub.native.example.json`, `deploy/hub.example.json`): the Mac app refuses `http://` to anything else and
 never follows a redirect with its credentials.
+
+Mailboxes are read over TLS or STARTTLS. An account added from the app, or declared in `hub.json`, may use
+unencrypted IMAP only toward the same machine; a declared account to another host needs
+`"allow_insecure_imap": true`, which is meant for disposable test servers.
 
 ## Docker
 
@@ -52,14 +58,19 @@ docker build -t switchboard-hub hub
 docker volume create switchboard-data
 # The quick path keeps the master key in the data volume (the hub user, uid 10001, owns it):
 docker run --rm -v switchboard-data:/data switchboard-hub keygen -out /data/master.key
-# Publish on loopback or your Tailscale address, never on 0.0.0.0 over plain HTTP:
+# Loopback only: the container listens on 8443 and the host publishes it on 127.0.0.1, so the pairing
+# address in deploy/hub.example.json (http://127.0.0.1:8443) is the one devices on this machine use.
 docker run -d --name switchboard -v switchboard-data:/data \
   -v "$PWD/deploy/hub.example.json:/etc/switchboard/hub.json:ro" \
   -p 127.0.0.1:8443:8443 switchboard-hub
 docker exec switchboard switchboard-hub pair -config /etc/switchboard/hub.json
 ```
 
-`deploy/hub.example.json` expects the key at `/data/master.key`. For production keep the key out of the data volume:
+To reach the hub from a phone, use HTTPS: put your certificate and key in a directory readable by uid 10001, mount it
+at `/certs`, use `deploy/hub.tls.example.json` with your own `public_url`, and publish the port on your Tailscale
+address (`-p 100.x.y.z:8443:8443`) instead of `127.0.0.1`. Never publish plain HTTP on a non-loopback address.
+
+The Docker examples expect the key at `/data/master.key`. For production keep the key out of the data volume:
 mount it as a read-only secret (mode 0600, readable by uid 10001) and point `master_key_file` at it, so a copy of the
 volume alone cannot open the vault. Set `public_url` to the address your devices will use.
 
