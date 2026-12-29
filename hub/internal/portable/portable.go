@@ -50,7 +50,7 @@ func refKind(ref string) string {
 
 type Counts struct{ Accounts, Messages int }
 
-func Export(st *store.Store, v *secret.Vault, pass string) ([]byte, error) {
+func Export(st *store.Store, v secret.Store, pass string) ([]byte, error) {
 	if len(pass) < 8 {
 		return nil, errors.New("passphrase must be at least 8 characters")
 	}
@@ -103,7 +103,7 @@ func seal(a archive, pass string) ([]byte, error) {
 	return append(append(append([]byte{}, magic...), salt...), sealed...), nil
 }
 
-func Import(data []byte, pass string, st *store.Store, v *secret.Vault) (Counts, error) {
+func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, error) {
 	if len(data) < len(magic)+16 || !bytes.Equal(data[:len(magic)], magic) {
 		return Counts{}, errors.New("not a Switchboard export")
 	}

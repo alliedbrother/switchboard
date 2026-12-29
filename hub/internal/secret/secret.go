@@ -23,7 +23,7 @@ func execRunner(name string, args ...string) ([]byte, error) {
 }
 
 type Resolver struct {
-	Vault          *Vault
+	Vault          Store
 	AllowPlaintext bool
 	Run            Runner
 }

@@ -60,6 +60,7 @@ func TestOpenKeepsAdminTokenOnlyInTheVault(t *testing.T) {
 }
 
 func TestOpenRejectsUnusableCredentials(t *testing.T) {
+	withBackend(t, "linux")
 	empty := filepath.Join(t.TempDir(), "pw")
 	os.WriteFile(empty, []byte("\n"), 0o600)
 	for name, c := range map[string]*config.Config{

@@ -18,7 +18,7 @@ import (
 
 type Hub struct {
 	Store    *store.Store
-	Vault    *secret.Vault
+	Vault    secret.Store
 	Resolver secret.Resolver
 	Now      func() time.Time
 

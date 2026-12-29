@@ -31,6 +31,9 @@ type Config struct {
 	TLSKey        string `json:"tls_key"`
 	MasterKeyFile string `json:"master_key_file"`
 	VaultPath     string `json:"vault_path"`
+	// SecretBackend is "file" (encrypted vault, needs master_key_file) or "keychain" (macOS login keychain).
+	// Empty means the file vault when master_key_file is set, else the keychain on macOS.
+	SecretBackend string `json:"secret_backend"`
 	// AllowPlaintextSecrets lets env: and file: references hold passwords. For disposable tests and demos only.
 	AllowPlaintextSecrets bool `json:"allow_plaintext_secrets"`
 	// AllowInsecureIMAP lets a declared account use security "none" toward a server that is not on this machine.
@@ -59,6 +62,11 @@ func Load(path string) (*Config, error) {
 	}
 	if c.VaultPath == "" {
 		c.VaultPath = filepath.Join(c.DataDir, "secrets.enc")
+	}
+	switch c.SecretBackend {
+	case "", "file", "keychain":
+	default:
+		return nil, fmt.Errorf("config: secret_backend must be file or keychain")
 	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return nil, fmt.Errorf("config: tls_cert and tls_key go together")

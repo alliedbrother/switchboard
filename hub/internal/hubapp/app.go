@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/switchboard-app/switchboard/hub/internal/api"
@@ -22,7 +23,7 @@ import (
 type App struct {
 	Cfg        *config.Config
 	Store      *store.Store
-	Vault      *secret.Vault
+	Vault      secret.Store
 	Hub        *hub.Hub
 	AdminToken string
 }
@@ -37,14 +38,7 @@ func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
-	if cfg.MasterKeyFile == "" {
-		return nil, fmt.Errorf("config: master_key_file is required (create one with: switchboard-hub keygen -out FILE)")
-	}
-	key, err := secret.LoadMasterKey(cfg.MasterKeyFile)
-	if err != nil {
-		return nil, err
-	}
-	v, err := secret.OpenVault(cfg.VaultPath, key)
+	v, err := openSecrets(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +69,32 @@ func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 		return nil, err
 	}
 	return &App{Cfg: cfg, Store: st, Vault: v, Hub: h, AdminToken: admin}, nil
+}
+
+// goos and newKeychain are replaced by tests, which never reach the real Keychain.
+var (
+	goos        = runtime.GOOS
+	newKeychain = func() secret.Store { return secret.NewKeychain("switchboard-hub") }
+)
+
+// openSecrets picks where credentials live: the macOS Keychain on a Mac unless a master key file is
+// configured, the encrypted file vault everywhere else.
+func openSecrets(cfg *config.Config) (secret.Store, error) {
+	useKeychain := cfg.SecretBackend == "keychain" || (cfg.SecretBackend == "" && cfg.MasterKeyFile == "" && goos == "darwin")
+	if useKeychain {
+		if goos != "darwin" {
+			return nil, fmt.Errorf("config: secret_backend keychain needs macOS")
+		}
+		return newKeychain(), nil
+	}
+	if cfg.MasterKeyFile == "" {
+		return nil, fmt.Errorf("config: master_key_file is required (create one with: switchboard-hub keygen -out FILE)")
+	}
+	key, err := secret.LoadMasterKey(cfg.MasterKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	return secret.OpenVault(cfg.VaultPath, key)
 }
 
 func (a *App) Close() { a.Store.Close() }

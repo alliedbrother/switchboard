@@ -20,9 +20,11 @@ cp ../deploy/hub.native.example.json /etc/switchboard/hub.json    # edit public_
 ./switchboard-hub pair  -config /etc/switchboard/hub.json -qr pairing.png   # QR code plus a one-time link
 ```
 
-Mailboxes are added from the Mac app (Accounts). The hub keeps each mailbox password in an encrypted vault
+Mailboxes are added from the Mac app (Accounts). On Linux the hub keeps each mailbox password in an encrypted vault
 (`secrets.enc`, AES-256-GCM) that only the master key file opens; the key file must be mode 0600. Back the key up
-separately from the data. The admin token lives in the vault too, never in a plain file.
+separately from the data. The admin token lives in the vault too, never in a plain file. On a Mac, a hub whose config
+has no `master_key_file` keeps these secrets in the login Keychain instead (service `switchboard-hub`); set
+`"secret_backend": "file"` or `"keychain"` to choose explicitly. The Keychain path needs no keygen step.
 
 Other ways to give a password, for seeded accounts in `hub.json` (`password_ref`): `vault:NAME` (set with
 `echo -n "$PW" | switchboard-hub secret NAME -config hub.json`) or `keychain:SERVICE/ACCOUNT` on macOS. `env:NAME` and
