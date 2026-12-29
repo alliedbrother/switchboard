@@ -6,14 +6,16 @@ let package = Package(
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "SwitchboardKit", targets: ["SwitchboardKit"]),
+        .library(name: "SwitchboardUI", targets: ["SwitchboardUI"]),
         .executable(name: "SwitchboardMac", targets: ["SwitchboardMac"]),
     ],
     targets: [
         .target(name: "SwitchboardKit"),
-        .executableTarget(name: "SwitchboardMac", dependencies: ["SwitchboardKit"]),
+        .target(name: "SwitchboardUI", dependencies: ["SwitchboardKit"]),
+        .executableTarget(name: "SwitchboardMac", dependencies: ["SwitchboardKit", "SwitchboardUI"]),
         .testTarget(
             name: "SwitchboardKitTests",
-            dependencies: ["SwitchboardKit"],
+            dependencies: ["SwitchboardKit", "SwitchboardUI"],
             resources: [.copy("Fixtures")]
         ),
     ]

@@ -1,53 +1,57 @@
 {
-    "conversations": [
-        {
-            "id": "0c977bf17a10f3d78ab6f448",
-            "account": "personal",
-            "subject": "Lease renewal for Maple Street",
-            "participants": [
-                "Priya Raman",
-                "Sai Akhil"
-            ],
-            "last_from": "Priya Raman",
-            "last_at": "2026-12-15T13:05:00Z",
-            "message_count": 3,
-            "snippet": "Good catch on the parking clause, I asked the landlord about the garage fee."
-        },
-        {
-            "id": "93f33f08374808440ef08747",
-            "account": "personal",
-            "subject": "Caf\u00e9 meetup on Saturday",
-            "participants": [
-                "Ren\u00e9e Dubois"
-            ],
-            "last_from": "Ren\u00e9e Dubois",
-            "last_at": "2026-12-12T17:30:00Z",
-            "message_count": 1,
-            "snippet": "See you at the caf\u00e9 at noon. Bring the quokka sketches!"
-        },
-        {
-            "id": "5f6076d39e65d402355de79a",
-            "account": "personal",
-            "subject": "Your December statement is ready",
-            "participants": [
-                "Orbit Bank"
-            ],
-            "last_from": "Orbit Bank",
-            "last_at": "2026-12-10T06:00:00Z",
-            "message_count": 1,
-            "snippet": "Your statement for December is ready to view."
-        },
-        {
-            "id": "1baf8944a623bf00725a2046",
-            "account": "personal",
-            "subject": "Hello without an id",
-            "participants": [
-                "unknown@example.com"
-            ],
-            "last_from": "unknown@example.com",
-            "last_at": "2026-12-09T12:00:00Z",
-            "message_count": 1,
-            "snippet": "This message has no Message-ID header at all."
-        }
-    ]
+ "conversations": [
+  {
+   "id": "bf3c4cf57c0b3dbbc2bf0060",
+   "account": "Personal",
+   "account_id": "6e7c365e794e",
+   "subject": "Lease renewal for Maple Street",
+   "participants": [
+    "Priya Raman",
+    "Sai Akhil"
+   ],
+   "last_from": "Priya Raman",
+   "last_at": "2026-12-15T13:05:00Z",
+   "message_count": 3,
+   "snippet": "Good catch on the parking clause, I asked the landlord about the garage fee."
+  },
+  {
+   "id": "fd4a1b3adeb1f1902602b6a3",
+   "account": "Personal",
+   "account_id": "6e7c365e794e",
+   "subject": "Café meetup on Saturday",
+   "participants": [
+    "Renée Dubois"
+   ],
+   "last_from": "Renée Dubois",
+   "last_at": "2026-12-12T17:30:00Z",
+   "message_count": 1,
+   "snippet": "See you at the café at noon. Bring the quokka sketches!"
+  },
+  {
+   "id": "4d577379a7c4246b5507b0b9",
+   "account": "Personal",
+   "account_id": "6e7c365e794e",
+   "subject": "Your December statement is ready",
+   "participants": [
+    "Orbit Bank"
+   ],
+   "last_from": "Orbit Bank",
+   "last_at": "2026-12-10T06:00:00Z",
+   "message_count": 1,
+   "snippet": "Your statement for December is ready to view."
+  },
+  {
+   "id": "80e9c5137cbc68799bf8f92b",
+   "account": "Personal",
+   "account_id": "6e7c365e794e",
+   "subject": "Hello without an id",
+   "participants": [
+    "unknown@example.com"
+   ],
+   "last_from": "unknown@example.com",
+   "last_at": "2026-12-09T12:00:00Z",
+   "message_count": 1,
+   "snippet": "This message has no Message-ID header at all."
+  }
+ ]
 }

@@ -1,153 +1,179 @@
 // Command switchboard-hub runs the Switchboard hub: it syncs mail into SQLite
 // and serves the inbox over HTTP.
 //
-//	switchboard-hub serve -config hub.json
-//	switchboard-hub pair  -config hub.json   # prints a one-time pairing code
+//	switchboard-hub keygen -out master.key            create the vault's master key
+//	switchboard-hub serve  -config hub.json
+//	switchboard-hub pair   -config hub.json [-qr pair.png]   print a one-time pairing link and QR code
+//	switchboard-hub secret -config hub.json NAME      store a secret (read from stdin) in the vault
+//	switchboard-hub devices|revoke ID -config hub.json
+//	switchboard-hub export|import FILE -config hub.json   passphrase from SWITCHBOARD_EXPORT_PASSPHRASE
 package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/switchboard-app/switchboard/hub/internal/api"
+	qrcode "github.com/skip2/go-qrcode"
+
 	"github.com/switchboard-app/switchboard/hub/internal/config"
-	"github.com/switchboard-app/switchboard/hub/internal/imapsync"
-	"github.com/switchboard-app/switchboard/hub/internal/store"
+	"github.com/switchboard-app/switchboard/hub/internal/hubapp"
+	"github.com/switchboard-app/switchboard/hub/internal/portable"
+	"github.com/switchboard-app/switchboard/hub/internal/secret"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: switchboard-hub serve|pair -config hub.json")
+		fmt.Fprintln(os.Stderr, "usage: switchboard-hub keygen|serve|pair|secret|devices|revoke|export|import ...")
 		os.Exit(2)
 	}
-	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
+	if err := run(os.Args[1], os.Args[2:]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(cmd string, args []string) error {
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	cfgPath := fs.String("config", "hub.json", "path to the hub configuration")
-	fs.Parse(os.Args[2:])
+	out := fs.String("out", "", "keygen: key file to create")
+	qr := fs.String("qr", "", "pair: also write the QR code as a PNG")
+	// Flags may follow the positional argument, as in `secret NAME -config x`.
+	var pos []string
+	for len(args) > 0 {
+		fs.Parse(args)
+		args = fs.Args()
+		if len(args) > 0 {
+			pos = append(pos, args[0])
+			args = args[1:]
+		}
+	}
+	if cmd == "keygen" {
+		if *out == "" {
+			return fmt.Errorf("keygen needs -out FILE")
+		}
+		return secret.GenerateMasterKey(*out)
+	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	switch os.Args[1] {
+	app, err := hubapp.Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+
+	switch cmd {
 	case "serve":
-		err = serve(cfg)
+		return serve(app)
 	case "pair":
-		err = pair(cfg)
-	default:
-		err = fmt.Errorf("unknown command %q", os.Args[1])
+		return pair(app, *qr)
+	case "secret":
+		if len(pos) != 1 {
+			return fmt.Errorf("secret needs NAME; the value is read from stdin")
+		}
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		return app.Vault.Set(pos[0], strings.TrimRight(string(b), "\r\n"))
+	case "devices":
+		ds, err := app.Store.Devices()
+		for _, d := range ds {
+			state := "active"
+			if d.Revoked {
+				state = "revoked"
+			}
+			fmt.Printf("%d\t%s\t%s\t%s\n", d.ID, d.Name, d.CreatedAt.Format(time.RFC3339), state)
+		}
+		return err
+	case "revoke":
+		if len(pos) != 1 {
+			return fmt.Errorf("revoke needs a device ID (see: devices)")
+		}
+		id, err := strconv.ParseInt(pos[0], 10, 64)
+		if err != nil {
+			return err
+		}
+		ok, err := app.Store.RevokeDevice(id)
+		if err == nil && !ok {
+			err = fmt.Errorf("no active device %d", id)
+		}
+		return err
+	case "export", "import":
+		if len(pos) != 1 {
+			return fmt.Errorf("%s needs a FILE", cmd)
+		}
+		pass := os.Getenv("SWITCHBOARD_EXPORT_PASSPHRASE")
+		if cmd == "export" {
+			data, err := portable.Export(app.Store, app.Vault, pass)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(pos[0], data, 0o600)
+		}
+		data, err := os.ReadFile(pos[0])
+		if err != nil {
+			return err
+		}
+		c, err := portable.Import(data, pass, app.Store, app.Vault)
+		if err == nil {
+			fmt.Printf("imported %d accounts and %d messages\n", c.Accounts, c.Messages)
+		}
+		return err
 	}
-	if err != nil {
-		log.Fatal(err)
-	}
+	return fmt.Errorf("unknown command %q", cmd)
 }
 
-func adminToken(dir string) (string, error) {
-	p := filepath.Join(dir, "admin-token")
-	if b, err := os.ReadFile(p); err == nil {
-		return strings.TrimSpace(string(b)), nil
-	}
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	t := hex.EncodeToString(raw)
-	return t, os.WriteFile(p, []byte(t+"\n"), 0o600)
-}
-
-func pair(cfg *config.Config) error {
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return err
-	}
-	st, err := store.Open(filepath.Join(cfg.DataDir, "hub.db"))
+func pair(app *hubapp.App, qrPath string) error {
+	code, err := app.Store.NewPairingCode(10*time.Minute, time.Now())
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	code, err := st.NewPairingCode(10*time.Minute, time.Now())
+	hubURL := app.Cfg.PublicURL
+	if hubURL == "" {
+		hubURL = "https://" + app.Cfg.Listen
+	}
+	link := "switchboard://pair?hub=" + url.QueryEscape(hubURL) + "&code=" + code
+	q, err := qrcode.New(link, qrcode.Medium)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Pairing code (valid 10 minutes, single use): %s\n", code)
+	fmt.Println(q.ToSmallString(false))
+	fmt.Printf("Pairing link (valid 10 minutes, single use):\n%s\n", link)
+	if qrPath != "" {
+		return q.WriteFile(512, qrPath)
+	}
 	return nil
 }
 
-func serve(cfg *config.Config) error {
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return err
-	}
-	accounts, err := cfg.IMAPAccounts()
-	if err != nil {
-		return err
-	}
-	st, err := store.Open(filepath.Join(cfg.DataDir, "hub.db"))
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	admin, err := adminToken(cfg.DataDir)
-	if err != nil {
-		return err
-	}
-
+func serve(app *hubapp.App) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	var syncMu sync.Mutex
-	syncAll := func() error {
-		syncMu.Lock()
-		defer syncMu.Unlock()
-		var first error
-		for _, a := range accounts {
-			n, err := imapsync.Sync(ctx, a, st)
-			if err != nil {
-				log.Printf("sync %s: %v", a.Name, err)
-				if first == nil {
-					first = fmt.Errorf("%s: %w", a.Name, err)
-				}
-				continue
-			}
-			log.Printf("sync %s: %d new messages", a.Name, n)
-		}
-		return first
-	}
-	go func() {
-		syncAll()
-		t := time.NewTicker(cfg.Interval())
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				syncAll()
-			}
-		}
-	}()
-
-	srv := &http.Server{Addr: cfg.Listen, ReadHeaderTimeout: 10 * time.Second,
-		Handler: (&api.Server{Store: st, AdminToken: admin, OnSync: syncAll}).Handler()}
+	go app.SyncLoop(ctx)
+	srv := &http.Server{Addr: app.Cfg.Listen, ReadHeaderTimeout: 10 * time.Second, Handler: app.Handler()}
 	go func() {
 		<-ctx.Done()
 		sc, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
 		srv.Shutdown(sc)
 	}()
-	log.Printf("hub listening on %s", cfg.Listen)
-	if cfg.TLSCert != "" {
-		err = srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
+	log.Printf("hub listening on %s", app.Cfg.Listen)
+	var err error
+	if app.Cfg.TLSCert != "" {
+		err = srv.ListenAndServeTLS(app.Cfg.TLSCert, app.Cfg.TLSKey)
 	} else {
-		log.Printf("warning: no TLS configured; serve only over a private network or a TLS proxy")
+		log.Printf("warning: no TLS configured; serve only on a private network (Tailscale) or behind a TLS proxy")
 		err = srv.ListenAndServe()
 	}
 	if err == http.ErrServerClosed {

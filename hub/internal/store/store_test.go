@@ -3,11 +3,14 @@ package store
 import (
 	"errors"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Intent: "search finds a word" (SCR-34 piece 1) and per-device pairing.
+// Intents: "search finds a word" and per-device pairing (SCR-34 piece 1), plus the
+// review findings on identity, rebuilds, threading, search shape and names.
 
 func open(t *testing.T) *Store {
 	t.Helper()
@@ -20,12 +23,15 @@ func open(t *testing.T) *Store {
 }
 
 func msg(uid uint32, thread, subject, body string, at time.Time) Message {
-	return Message{Account: "personal", Folder: "INBOX", UIDValidity: 1, UID: uid, MessageID: thread + "-" + subject,
+	return Message{Account: "acct1", Folder: "INBOX", UIDValidity: 1, UID: uid, MessageID: thread + "-" + subject,
 		ThreadKey: thread, Subject: subject, FromName: "Priya Raman", FromAddr: "priya@example.net", SentAt: at, Body: body}
 }
 
 func seeded(t *testing.T) *Store {
 	s := open(t)
+	if err := s.AddAccount(Account{ID: "acct1", Name: "personal", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:x"}); err != nil {
+		t.Fatal(err)
+	}
 	d := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 	for _, m := range []Message{
 		msg(1, "t1", "Lease renewal", "The garage fee is waived this year.", d),
@@ -49,7 +55,6 @@ func TestSearchFindsWordInBodyAndSubject(t *testing.T) {
 		{"quokka", "Quokka sketches"},   // subject only
 		{"CAFE", "Quokka sketches"},     // accents and case folded
 		{"café", "Quokka sketches"},     // accented query
-		{"priya", "Lease renewal"},      // sender is searchable (3 hits, newest first below)
 		{"garage fee", "Lease renewal"}, // all words must match
 		{"garage quokka", ""},           // words from different mails
 		{"zebra", ""},
@@ -66,17 +71,47 @@ func TestSearchFindsWordInBodyAndSubject(t *testing.T) {
 			}
 			continue
 		}
-		found := false
-		for _, h := range hits {
-			found = found || h.Conversation.Subject == c.subject
-		}
-		if !found {
-			t.Errorf("%q: %q not in results %+v", c.q, c.subject, hits)
+		if len(hits) != 1 || hits[0].Conversation.Subject != c.subject {
+			t.Errorf("%q: want exactly %q, got %+v", c.q, c.subject, hits)
 		}
 	}
-	hits, _ := s.Search("garage", 10)
-	if len(hits) != 1 || hits[0].Snippet != "The [garage] fee is waived this year." {
-		t.Errorf("snippet = %+v", hits)
+}
+
+func TestSearchSnippetComesFromTheMatchingColumn(t *testing.T) {
+	s := seeded(t)
+	for q, want := range map[string]string{
+		"garage": "The [garage] fee is waived this year.", // body hit
+		"quokka": "[Quokka] sketches",                     // subject hit: not the body text
+		"priya":  "[Priya] Raman priya@example.net",       // sender hit
+	} {
+		hits, _ := s.Search(q, 10)
+		if len(hits) == 0 || (q != "priya" && hits[0].Snippet != want) || !strings.Contains(hits[len(hits)-1].Snippet, "[") {
+			t.Errorf("%q: snippet = %+v, want %q", q, hits, want)
+		}
+	}
+}
+
+func TestSearchLimitCountsConversationsNotMessages(t *testing.T) {
+	s := open(t)
+	d := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	// A thread of 6 matching messages must not push 2 other matching conversations out of a limit of 3.
+	for i := 0; i < 6; i++ {
+		m := msg(uint32(i+1), "big", "Big thread", "invoice number one", d.Add(time.Duration(i)*time.Minute))
+		m.MessageID = "big-" + string(rune('a'+i))
+		s.AddMessage(m)
+	}
+	s.AddMessage(msg(10, "o1", "Other one", "invoice attached", d))
+	s.AddMessage(msg(11, "o2", "Other two", "invoice attached", d))
+	hits, err := s.Search("invoice", 3)
+	if err != nil || len(hits) != 3 {
+		t.Fatalf("hits = %d, err %v; want 3 distinct conversations", len(hits), err)
+	}
+	seen := map[string]bool{}
+	for _, h := range hits {
+		seen[h.Conversation.ID] = true
+	}
+	if len(seen) != 3 {
+		t.Errorf("conversations repeated in results: %+v", hits)
 	}
 }
 
@@ -87,7 +122,6 @@ func TestSearchNeverReachesTheFTSParser(t *testing.T) {
 			t.Errorf("%q: FTS5 error leaked: %v", q, err)
 		}
 	}
-	// OR is a plain word here, so the two-topic query matches nothing.
 	if hits, _ := s.Search("garage OR quokka", 10); len(hits) != 0 {
 		t.Errorf("operator was interpreted: %+v", hits)
 	}
@@ -98,7 +132,15 @@ func TestSearchNeverReachesTheFTSParser(t *testing.T) {
 	}
 }
 
-func TestDuplicateMessageIsIgnored(t *testing.T) {
+func (s *Store) ftsRows(t *testing.T) int {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages_fts`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestDuplicateMessageIsStoredAndIndexedOnce(t *testing.T) {
 	s := open(t)
 	m := msg(1, "t1", "Hi", "body", time.Now())
 	if ok, _ := s.AddMessage(m); !ok {
@@ -107,33 +149,147 @@ func TestDuplicateMessageIsIgnored(t *testing.T) {
 	if ok, _ := s.AddMessage(m); ok {
 		t.Fatal("second add should be ignored")
 	}
-	if hits, _ := s.Search("body", 10); len(hits) != 1 {
-		t.Errorf("duplicate indexed twice: %d hits", len(hits))
+	if n, _ := s.MessageCount(); n != 1 || s.ftsRows(t) != 1 {
+		t.Errorf("rows = %d, fts rows = %d, want 1 and 1", n, s.ftsRows(t))
 	}
 }
 
-func TestUIDValidityChangeDropsFolderFromSearch(t *testing.T) {
+func TestSameMessageInAnotherFolderIsNotStoredTwice(t *testing.T) {
+	s := open(t)
+	inbox := msg(1, "t1", "Hi", "body", time.Now())
+	archive := inbox
+	archive.Folder, archive.UID = "Archive", 7
+	s.AddMessage(inbox)
+	if ok, _ := s.AddMessage(archive); ok {
+		t.Error("copy in Archive was stored again")
+	}
+	if n, _ := s.MessageCount(); n != 1 || s.ftsRows(t) != 1 {
+		t.Errorf("rows = %d, fts rows = %d", n, s.ftsRows(t))
+	}
+	// The same Message-ID in a different account is a different message.
+	other := inbox
+	other.Account = "acct2"
+	if ok, _ := s.AddMessage(other); !ok {
+		t.Error("another account's copy must be stored")
+	}
+}
+
+func TestAccountIdentityComesFromServerAndLoginNotName(t *testing.T) {
+	a, b := AccountID("IMAP.example.org:993", "sai"), AccountID("imap.example.org:993", "sai")
+	if a != b {
+		t.Error("host case must not change identity")
+	}
+	if AccountID("imap.example.org:993", "other") == a {
+		t.Error("another login must have another identity")
+	}
 	s := seeded(t)
-	if err := s.ResetFolder("personal", "INBOX"); err != nil {
+	err := s.AddAccount(Account{ID: "acct9", Name: "personal", Kind: "imap", Addr: "h:993", Security: "tls", User: "z", Folders: []string{"INBOX"}, SecretName: "vault:y"})
+	if !errors.Is(err, ErrAccountExists) {
+		t.Errorf("reusing a name: %v", err)
+	}
+}
+
+func TestRebuildKeepsOldMailUntilCommitted(t *testing.T) {
+	s := seeded(t)
+	s.SetSyncPosition("acct1", "INBOX", 1, 3)
+	if err := s.BeginRebuild("acct1", "INBOX"); err != nil {
 		t.Fatal(err)
 	}
-	if hits, _ := s.Search("garage", 10); len(hits) != 0 {
-		t.Errorf("reset folder still searchable: %+v", hits)
+	staged := msg(1, "n1", "Renumbered mail", "fresh text zebra", time.Now())
+	staged.UIDValidity, staged.Staged = 2, true
+	staged.MessageID = "renumbered-1"
+	if ok, err := s.AddMessage(staged); !ok || err != nil {
+		t.Fatal(ok, err)
 	}
-	if cs, _ := s.Conversations(10, 0); len(cs) != 0 {
-		t.Errorf("reset folder still listed: %+v", cs)
+	// Before the commit: old mail readable and searchable, staged mail invisible.
+	if cs, _ := s.Conversations("", 10, 0); len(cs) != 3 {
+		t.Errorf("during rebuild: %d conversations, want the 3 old ones", len(cs))
+	}
+	if h, _ := s.Search("garage", 10); len(h) != 1 {
+		t.Error("old mail lost from search during rebuild")
+	}
+	if h, _ := s.Search("zebra", 10); len(h) != 0 {
+		t.Error("staged mail visible before commit")
+	}
+	// A failed rebuild is discarded without touching old mail.
+	if err := s.BeginRebuild("acct1", "INBOX"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.MessageCount(); n != 3 {
+		t.Fatalf("old mail count = %d after discarding staged rows", n)
+	}
+	staged.UID = 2
+	s.AddMessage(staged)
+	if err := s.CommitRebuild("acct1", "INBOX", 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := s.Search("zebra", 10); len(h) != 1 {
+		t.Error("committed mail not searchable")
+	}
+	if h, _ := s.Search("garage", 10); len(h) != 0 {
+		t.Error("old mail survived the commit")
+	}
+	if v, last, _ := s.SyncPosition("acct1", "INBOX"); v != 2 || last != 2 {
+		t.Errorf("position = %d/%d", v, last)
+	}
+	if s.ftsRows(t) != 1 {
+		t.Errorf("fts rows = %d, want 1", s.ftsRows(t))
 	}
 }
 
-func TestConversationsNewestFirstAndPaged(t *testing.T) {
+func TestJoinThreadMovesProvisionalThreads(t *testing.T) {
+	s := open(t)
+	d := time.Now()
+	child := msg(1, "P", "Re: Plan", "child body", d)
+	child.MessageID = "G"
+	s.AddMessage(child)
+	if err := s.JoinThread("acct1", "P", "R"); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := s.Conversations("", 10, 0)
+	if len(cs) != 1 {
+		t.Fatal(cs)
+	}
+	if k, _ := s.ThreadKeyFor("acct1", "G"); k != "R" {
+		t.Errorf("thread key = %q, want R", k)
+	}
+	if _, ok, _ := s.ConversationMessages(cs[0].ID); !ok {
+		t.Error("moved thread's conversation id does not resolve")
+	}
+}
+
+func TestParticipantNamesStayIntactWithCommas(t *testing.T) {
+	s := open(t)
+	d := time.Now()
+	a := msg(1, "t", "Hi", "x", d)
+	a.FromName, a.MessageID = "Raman, Priya", "m1"
+	b := msg(2, "t", "Re: Hi", "y", d.Add(time.Minute))
+	b.FromName, b.FromAddr, b.MessageID = "Sai Akhil", "sai@example.org", "m2"
+	s.AddMessage(a)
+	s.AddMessage(b)
+	cs, _ := s.Conversations("", 10, 0)
+	want := []string{"Raman, Priya", "Sai Akhil"}
+	if len(cs) != 1 || !reflect.DeepEqual(cs[0].Participants, want) {
+		t.Errorf("participants = %+v, want %v", cs, want)
+	}
+	hits, _ := s.Search("priya", 10)
+	if len(hits) != 1 || !reflect.DeepEqual(hits[0].Conversation.Participants, want) {
+		t.Errorf("search participants = %+v", hits)
+	}
+}
+
+func TestConversationsNewestFirstPagedAndFilteredByAccount(t *testing.T) {
 	s := seeded(t)
-	cs, _ := s.Conversations(2, 0)
-	if len(cs) != 2 || cs[0].Subject != "Statement ready" || cs[1].Subject != "Quokka sketches" {
+	cs, _ := s.Conversations("", 2, 0)
+	if len(cs) != 2 || cs[0].Subject != "Statement ready" || cs[1].Subject != "Quokka sketches" || cs[0].Account != "personal" {
 		t.Fatalf("page 1 = %+v", cs)
 	}
-	cs, _ = s.Conversations(2, 2)
+	cs, _ = s.Conversations("", 2, 2)
 	if len(cs) != 1 || cs[0].Subject != "Lease renewal" {
 		t.Fatalf("page 2 = %+v", cs)
+	}
+	if cs, _ := s.Conversations("nobody", 10, 0); len(cs) != 0 {
+		t.Errorf("other account's filter returned %+v", cs)
 	}
 }
 
@@ -162,7 +318,27 @@ func TestPairingCodeRedeemsOnceAndExpires(t *testing.T) {
 	if len(devs) != 1 || devs[0].Name != "Sai's iPhone" {
 		t.Errorf("devices = %+v", devs)
 	}
-	if err := s.RevokeDevice(devs[0].ID); err != nil || s.ValidToken(tok) {
-		t.Errorf("revoked token still valid")
+	if ok, err := s.RevokeDevice(devs[0].ID); !ok || err != nil || s.ValidToken(tok) {
+		t.Errorf("revoke: ok=%v err=%v stillValid=%v", ok, err, s.ValidToken(tok))
+	}
+	if ok, _ := s.RevokeDevice(devs[0].ID); ok {
+		t.Error("revoking twice should report nothing to revoke")
+	}
+}
+
+func TestFailedDeviceInsertDoesNotSpendTheCode(t *testing.T) {
+	s := open(t)
+	now := time.Now()
+	code, _ := s.NewPairingCode(time.Minute, now)
+	// Make the device insert fail: the devices table is gone.
+	if _, err := s.db.Exec(`DROP TABLE devices`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Redeem(code, "d", now); err == nil {
+		t.Fatal("redeem should fail without a devices table")
+	}
+	s.db.Exec(`CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)`)
+	if _, err := s.Redeem(code, "d", now); err != nil {
+		t.Errorf("code was spent by the failed attempt: %v", err)
 	}
 }

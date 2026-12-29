@@ -2,10 +2,10 @@
 package store
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,13 +16,28 @@ import (
 
 type Store struct{ db *sql.DB }
 
+// messages.live is 0 while a folder is being rebuilt after the server changed
+// its UID validity; the old rows stay readable until the replacement is complete.
 const schema = `
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'imap',
+  addr TEXT NOT NULL,
+  security TEXT NOT NULL,
+  user TEXT NOT NULL,
+  folders TEXT NOT NULL,
+  secret_name TEXT NOT NULL,
+  last_sync_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
   account TEXT NOT NULL,
   folder TEXT NOT NULL,
   uidvalidity INTEGER NOT NULL,
   uid INTEGER NOT NULL,
+  live INTEGER NOT NULL DEFAULT 1,
   message_id TEXT NOT NULL,
   thread_key TEXT NOT NULL,
   conv_id TEXT NOT NULL,
@@ -33,12 +48,16 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   UNIQUE(account, folder, uidvalidity, uid)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS messages_identity ON messages(account, message_id, live) WHERE message_id != '';
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(account, thread_key);
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   subject, sender, body, tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
   INSERT INTO messages_fts(rowid, subject, sender, body) VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = old.id;
 END;
 CREATE TABLE IF NOT EXISTS sync_state (
   account TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, last_uid INTEGER NOT NULL,
@@ -55,7 +74,7 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// One writer connection keeps SQLite from returning SQLITE_BUSY between sync and API writes.
+	// One connection keeps SQLite from returning SQLITE_BUSY between sync and API writes.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
@@ -66,6 +85,109 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// ---- accounts ----
+
+type Account struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Kind       string    `json:"kind"`
+	Addr       string    `json:"addr"`
+	Security   string    `json:"security"`
+	User       string    `json:"user"`
+	Folders    []string  `json:"folders"`
+	SecretName string    `json:"-"`
+	LastSyncAt time.Time `json:"last_sync_at"`
+	LastError  string    `json:"last_error"`
+}
+
+// AccountID identifies a mailbox by server and login, never by its display
+// name, so renaming or reusing a name cannot mix two mailboxes' mail.
+func AccountID(addr, user string) string {
+	h := sha256.Sum256([]byte(strings.ToLower(addr) + "\x00" + user))
+	return hex.EncodeToString(h[:6])
+}
+
+var ErrAccountExists = errors.New("an account with this name or login already exists")
+
+func (s *Store) AddAccount(a Account) error {
+	f, _ := json.Marshal(a.Folders)
+	_, err := s.db.Exec(`INSERT INTO accounts(id, name, kind, addr, security, user, folders, secret_name) VALUES (?,?,?,?,?,?,?,?)`,
+		a.ID, a.Name, a.Kind, a.Addr, a.Security, a.User, string(f), a.SecretName)
+	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+		return ErrAccountExists
+	}
+	return err
+}
+
+// UpsertAccount adds the account or updates its connection settings.
+func (s *Store) UpsertAccount(a Account) error {
+	f, _ := json.Marshal(a.Folders)
+	_, err := s.db.Exec(`INSERT INTO accounts(id, name, kind, addr, security, user, folders, secret_name) VALUES (?,?,?,?,?,?,?,?)
+	 ON CONFLICT(id) DO UPDATE SET name=excluded.name, security=excluded.security, folders=excluded.folders, secret_name=excluded.secret_name`,
+		a.ID, a.Name, a.Kind, a.Addr, a.Security, a.User, string(f), a.SecretName)
+	return err
+}
+
+func (s *Store) Accounts() ([]Account, error) {
+	rows, err := s.db.Query(`SELECT id, name, kind, addr, security, user, folders, secret_name, last_sync_at, last_error FROM accounts ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Account{}
+	for rows.Next() {
+		var a Account
+		var f string
+		var at int64
+		if err := rows.Scan(&a.ID, &a.Name, &a.Kind, &a.Addr, &a.Security, &a.User, &f, &a.SecretName, &at, &a.LastError); err != nil {
+			return nil, err
+		}
+		json.Unmarshal([]byte(f), &a.Folders)
+		if a.Folders == nil {
+			a.Folders = []string{}
+		}
+		a.LastSyncAt = time.Unix(at, 0).UTC()
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Account(id string) (Account, bool, error) {
+	as, err := s.Accounts()
+	if err != nil {
+		return Account{}, false, err
+	}
+	for _, a := range as {
+		if a.ID == id {
+			return a, true, nil
+		}
+	}
+	return Account{}, false, nil
+}
+
+// DeleteAccount removes an account with its mail and sync position.
+func (s *Store) DeleteAccount(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SetAccountStatus records the outcome of a sync: an empty errMsg means success.
+func (s *Store) SetAccountStatus(id, errMsg string, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE accounts SET last_error=?, last_sync_at=? WHERE id=?`, errMsg, at.Unix(), id)
+	return err
+}
+
+// ---- messages ----
+
 type Message struct {
 	Account, Folder      string
 	UIDValidity, UID     uint32
@@ -74,14 +196,21 @@ type Message struct {
 	FromName, FromAddr   string
 	SentAt               time.Time
 	Body                 string
+	Staged               bool // part of a folder rebuild that is not live yet
 }
 
-// AddMessage stores a message; it reports false when the message was already stored.
+// AddMessage stores a message; it reports false when the message was already
+// stored, including when the same Message-ID was synced from another folder.
 func (s *Store) AddMessage(m Message) (bool, error) {
+	live := 1
+	if m.Staged {
+		live = 0
+	}
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
-	 (account, folder, uidvalidity, uid, message_id, thread_key, conv_id, subject, from_name, from_addr, sent_at, body)
-	 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		m.Account, m.Folder, m.UIDValidity, m.UID, m.MessageID, m.ThreadKey, convID(m.Account, m.ThreadKey), m.Subject, m.FromName, m.FromAddr, m.SentAt.Unix(), m.Body)
+	 (account, folder, uidvalidity, uid, live, message_id, thread_key, conv_id, subject, from_name, from_addr, sent_at, body)
+	 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.Account, m.Folder, m.UIDValidity, m.UID, live, m.MessageID, m.ThreadKey, convID(m.Account, m.ThreadKey),
+		m.Subject, m.FromName, m.FromAddr, m.SentAt.Unix(), m.Body)
 	if err != nil {
 		return false, err
 	}
@@ -97,6 +226,17 @@ func (s *Store) ThreadKeyFor(account, messageID string) (string, error) {
 		return "", nil
 	}
 	return k, err
+}
+
+// JoinThread moves every message filed under thread key `from` into `to`.
+// A reply that arrives before its ancestors is filed under a provisional key;
+// once the ancestor shows the real root, the provisional thread merges here.
+func (s *Store) JoinThread(account, from, to string) error {
+	if from == to || from == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE messages SET thread_key=?, conv_id=? WHERE account=? AND thread_key=?`, to, convID(account, to), account, from)
+	return err
 }
 
 // SyncPosition returns the stored UID validity and highest UID for a folder.
@@ -115,28 +255,45 @@ func (s *Store) SetSyncPosition(account, folder string, validity, lastUID uint32
 	return err
 }
 
-// ResetFolder drops a folder's messages after the server changed its UID validity.
-func (s *Store) ResetFolder(account, folder string) error {
+// BeginRebuild discards leftovers of an earlier failed rebuild of a folder.
+func (s *Store) BeginRebuild(account, folder string) error {
+	_, err := s.db.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=0`, account, folder)
+	return err
+}
+
+// CommitRebuild replaces the folder's live mail with the staged mail and moves
+// the cursor in one transaction, so a failure before this point loses nothing.
+func (s *Store) CommitRebuild(account, folder string, validity, lastUID uint32) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE account=? AND folder=?)`, account, folder); err != nil {
+	if _, err := tx.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=1`, account, folder); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM messages WHERE account=? AND folder=?`, account, folder); err != nil {
+	if _, err := tx.Exec(`UPDATE messages SET live=1 WHERE account=? AND folder=? AND live=0`, account, folder); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM sync_state WHERE account=? AND folder=?`, account, folder); err != nil {
+	if _, err := tx.Exec(`INSERT INTO sync_state(account, folder, uidvalidity, last_uid) VALUES (?,?,?,?)
+	 ON CONFLICT(account, folder) DO UPDATE SET uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid`,
+		account, folder, validity, lastUID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
+// MessageCount counts live messages.
+func (s *Store) MessageCount() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE live=1`).Scan(&n)
+	return n, err
+}
+
 type Conversation struct {
 	ID           string    `json:"id"`
 	Account      string    `json:"account"`
+	AccountID    string    `json:"account_id"`
 	Subject      string    `json:"subject"`
 	Participants []string  `json:"participants"`
 	LastFrom     string    `json:"last_from"`
@@ -161,44 +318,71 @@ func convID(account, thread string) string {
 
 const convSelect = `
 SELECT m.account, m.thread_key,
-  (SELECT subject FROM messages f WHERE f.account=m.account AND f.thread_key=m.thread_key ORDER BY sent_at ASC, id ASC LIMIT 1),
+  (SELECT subject FROM messages f WHERE f.account=m.account AND f.thread_key=m.thread_key AND f.live=1 ORDER BY sent_at ASC, id ASC LIMIT 1),
   MAX(m.sent_at), COUNT(*),
-  (SELECT CASE WHEN from_name != '' THEN from_name ELSE from_addr END FROM messages l WHERE l.account=m.account AND l.thread_key=m.thread_key ORDER BY sent_at DESC, id DESC LIMIT 1),
-  (SELECT substr(body,1,140) FROM messages l WHERE l.account=m.account AND l.thread_key=m.thread_key ORDER BY sent_at DESC, id DESC LIMIT 1),
-  (SELECT group_concat(DISTINCT CASE WHEN from_name != '' THEN from_name ELSE from_addr END) FROM messages p WHERE p.account=m.account AND p.thread_key=m.thread_key)
-FROM messages m `
+  (SELECT CASE WHEN from_name != '' THEN from_name ELSE from_addr END FROM messages l WHERE l.account=m.account AND l.thread_key=m.thread_key AND l.live=1 ORDER BY sent_at DESC, id DESC LIMIT 1),
+  (SELECT substr(body,1,140) FROM messages l WHERE l.account=m.account AND l.thread_key=m.thread_key AND l.live=1 ORDER BY sent_at DESC, id DESC LIMIT 1),
+  (SELECT json_group_array(n) FROM (SELECT CASE WHEN from_name != '' THEN from_name ELSE from_addr END AS n FROM messages p
+     WHERE p.account=m.account AND p.thread_key=m.thread_key AND p.live=1 GROUP BY n ORDER BY MIN(p.sent_at), MIN(p.id)))
+FROM messages m WHERE m.live=1 `
 
-func scanConv(rows *sql.Rows) ([]Conversation, error) {
-	defer rows.Close()
+func (s *Store) accountNames() map[string]string {
+	out := map[string]string{}
+	as, _ := s.Accounts()
+	for _, a := range as {
+		out[a.ID] = a.Name
+	}
+	return out
+}
+
+func (s *Store) scanConv(rows *sql.Rows) ([]Conversation, error) {
 	out := []Conversation{}
 	for rows.Next() {
 		var c Conversation
 		var thread, parts string
 		var at int64
-		if err := rows.Scan(&c.Account, &thread, &c.Subject, &at, &c.Count, &c.LastFrom, &c.Snippet, &parts); err != nil {
+		if err := rows.Scan(&c.AccountID, &thread, &c.Subject, &at, &c.Count, &c.LastFrom, &c.Snippet, &parts); err != nil {
 			return nil, err
 		}
-		c.ID = convID(c.Account, thread)
+		c.ID = convID(c.AccountID, thread)
 		c.LastAt = time.Unix(at, 0).UTC()
-		c.Participants = strings.Split(parts, ",")
+		if err := json.Unmarshal([]byte(parts), &c.Participants); err != nil {
+			return nil, err
+		}
 		c.Snippet = strings.Join(strings.Fields(c.Snippet), " ")
 		out = append(out, c)
 	}
-	return out, rows.Err()
-}
-
-// Conversations lists threads, newest activity first.
-func (s *Store) Conversations(limit, offset int) ([]Conversation, error) {
-	rows, err := s.db.Query(convSelect+` GROUP BY m.account, m.thread_key ORDER BY MAX(m.sent_at) DESC, m.account, m.thread_key LIMIT ? OFFSET ?`, limit, offset)
+	err := rows.Err()
+	rows.Close() // the single connection must be free before the accounts query
 	if err != nil {
 		return nil, err
 	}
-	return scanConv(rows)
+	names := s.accountNames()
+	for i := range out {
+		if out[i].Account = names[out[i].AccountID]; out[i].Account == "" {
+			out[i].Account = out[i].AccountID
+		}
+	}
+	return out, nil
+}
+
+// Conversations lists threads, newest activity first; an empty account means all.
+func (s *Store) Conversations(account string, limit, offset int) ([]Conversation, error) {
+	q, args := convSelect, []any{}
+	if account != "" {
+		q += `AND m.account=? `
+		args = append(args, account)
+	}
+	rows, err := s.db.Query(q+`GROUP BY m.account, m.thread_key ORDER BY MAX(m.sent_at) DESC, m.account, m.thread_key LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	if err != nil {
+		return nil, err
+	}
+	return s.scanConv(rows)
 }
 
 // ConversationMessages returns a thread's messages oldest first; ok is false for an unknown id.
 func (s *Store) ConversationMessages(id string) (msgs []ChatMessage, ok bool, err error) {
-	rows, err := s.db.Query(`SELECT id, from_name, from_addr, sent_at, subject, body FROM messages WHERE conv_id=? ORDER BY sent_at ASC, id ASC`, id)
+	rows, err := s.db.Query(`SELECT id, from_name, from_addr, sent_at, subject, body FROM messages WHERE conv_id=? AND live=1 ORDER BY sent_at ASC, id ASC`, id)
 	if err != nil {
 		return nil, false, err
 	}
@@ -238,43 +422,57 @@ func ftsQuery(q string) (string, error) {
 	return strings.Join(parts, " "), nil
 }
 
-// Search finds conversations holding every word of q in a subject, sender or body.
+// Search finds conversations holding every word of q in a subject, sender or
+// body. Each conversation appears once, with the snippet of its best-matching
+// message taken from whichever column matched.
 func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 	fq, err := ftsQuery(q)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT m.account, m.thread_key, m.id,
-	   snippet(messages_fts, 2, '[', ']', '…', 12), bm25(messages_fts)
-	 FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
-	 WHERE messages_fts MATCH ? ORDER BY bm25(messages_fts) LIMIT ?`, fq, limit*5)
+	// FTS5 auxiliary functions cannot run inside a window, so messages stream in
+	// rank order and the first (best) one of each conversation is kept until
+	// `limit` conversations are found; the limit never hides a conversation
+	// behind many matches of another.
+	rows, err := s.db.Query(`SELECT m.id, m.account, m.thread_key
+	   FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+	   WHERE messages_fts MATCH ? AND m.live=1 ORDER BY bm25(messages_fts)`, fq)
 	if err != nil {
 		return nil, err
 	}
-	type hit struct{ account, thread, snip string }
+	type hit struct {
+		id              int64
+		account, thread string
+		snip            string
+	}
 	var hits []hit
 	seen := map[string]bool{}
-	for rows.Next() {
+	for len(hits) < limit && rows.Next() {
 		var h hit
-		var id int64
-		var rank float64
-		if err := rows.Scan(&h.account, &h.thread, &id, &h.snip, &rank); err != nil {
+		if err := rows.Scan(&h.id, &h.account, &h.thread); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if k := h.account + "\x00" + h.thread; !seen[k] && len(hits) < limit {
+		if k := h.account + "\x00" + h.thread; !seen[k] {
 			seen[k] = true
 			hits = append(hits, h)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 	out := []SearchHit{}
 	for _, h := range hits {
-		cr, err := s.db.Query(convSelect+` WHERE m.account=? AND m.thread_key=? GROUP BY m.account, m.thread_key`, h.account, h.thread)
+		if err := s.db.QueryRow(`SELECT snippet(messages_fts, -1, '[', ']', '…', 12) FROM messages_fts WHERE messages_fts MATCH ? AND rowid=?`, fq, h.id).Scan(&h.snip); err != nil {
+			return nil, err
+		}
+		cr, err := s.db.Query(convSelect+`AND m.account=? AND m.thread_key=? GROUP BY m.account, m.thread_key`, h.account, h.thread)
 		if err != nil {
 			return nil, err
 		}
-		cs, err := scanConv(cr)
+		cs, err := s.scanConv(cr)
 		if err != nil {
 			return nil, err
 		}
@@ -285,86 +483,45 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 	return out, nil
 }
 
-func hashToken(t string) string {
-	h := sha256.Sum256([]byte(t))
-	return hex.EncodeToString(h[:])
-}
-
-func randomToken(nbytes int) (string, error) {
-	b := make([]byte, nbytes)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
-// NewPairingCode creates a single-use code. Only its hash is stored.
-func (s *Store) NewPairingCode(ttl time.Duration, now time.Time) (string, error) {
-	// 10 random bytes in base-32-like digits: not guessable inside the ttl.
-	raw, err := randomToken(10)
-	if err != nil {
-		return "", err
-	}
-	code := strings.ToUpper(raw[:5] + "-" + raw[5:10] + "-" + raw[10:15])
-	_, err = s.db.Exec(`INSERT INTO pairing_codes(code_hash, expires_at) VALUES (?,?)`, hashToken(code), now.Add(ttl).Unix())
-	return code, err
-}
-
-var ErrBadCode = errors.New("pairing code is invalid, used or expired")
-
-// Redeem exchanges a pairing code for a new per-device token, once.
-func (s *Store) Redeem(code, deviceName string, now time.Time) (string, error) {
-	code = strings.ToUpper(strings.TrimSpace(code))
-	res, err := s.db.Exec(`UPDATE pairing_codes SET used=1 WHERE code_hash=? AND used=0 AND expires_at>?`, hashToken(code), now.Unix())
-	if err != nil {
-		return "", err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return "", ErrBadCode
-	}
-	tok, err := randomToken(32)
-	if err != nil {
-		return "", err
-	}
-	if _, err := s.db.Exec(`INSERT INTO devices(name, token_hash, created_at) VALUES (?,?,?)`, deviceName, hashToken(tok), now.Unix()); err != nil {
-		return "", err
-	}
-	return tok, nil
-}
-
-func (s *Store) ValidToken(tok string) bool {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM devices WHERE token_hash=? AND revoked=0`, hashToken(tok)).Scan(&n)
-	return err == nil && n > 0
-}
-
-func (s *Store) RevokeDevice(id int64) error {
-	_, err := s.db.Exec(`UPDATE devices SET revoked=1 WHERE id=?`, id)
-	return err
-}
-
-type Device struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
-	Revoked   bool      `json:"revoked"`
-}
-
-func (s *Store) Devices() ([]Device, error) {
-	rows, err := s.db.Query(`SELECT id, name, created_at, revoked FROM devices ORDER BY id`)
+// AllMessages returns every live message, oldest first, for export.
+func (s *Store) AllMessages() ([]Message, error) {
+	rows, err := s.db.Query(`SELECT account, folder, uidvalidity, uid, message_id, thread_key, subject, from_name, from_addr, sent_at, body
+	 FROM messages WHERE live=1 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Device{}
+	var out []Message
 	for rows.Next() {
-		var d Device
+		var m Message
 		var at int64
-		if err := rows.Scan(&d.ID, &d.Name, &at, &d.Revoked); err != nil {
+		if err := rows.Scan(&m.Account, &m.Folder, &m.UIDValidity, &m.UID, &m.MessageID, &m.ThreadKey, &m.Subject, &m.FromName, &m.FromAddr, &at, &m.Body); err != nil {
 			return nil, err
 		}
-		d.CreatedAt = time.Unix(at, 0).UTC()
-		out = append(out, d)
+		m.SentAt = time.Unix(at, 0).UTC()
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+type SyncState struct {
+	Account, Folder      string
+	UIDValidity, LastUID uint32
+}
+
+func (s *Store) SyncStates() ([]SyncState, error) {
+	rows, err := s.db.Query(`SELECT account, folder, uidvalidity, last_uid FROM sync_state ORDER BY account, folder`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SyncState
+	for rows.Next() {
+		var st SyncState
+		if err := rows.Scan(&st.Account, &st.Folder, &st.UIDValidity, &st.LastUID); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
 	}
 	return out, rows.Err()
 }

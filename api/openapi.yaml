@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Switchboard hub API
-  version: 0.1.0
+  version: 0.2.0
   license: { name: AGPL-3.0-or-later, identifier: AGPL-3.0-or-later }
 servers:
   - url: https://hub.example.net
@@ -10,135 +10,183 @@ security:
 paths:
   /healthz:
     get:
-      security: []
+      operationId: healthz
       summary: Liveness check
+      security: []
       responses:
-        "200": { description: ok }
-  /v1/pairing-codes:
-    post:
-      security: [{ adminToken: [] }]
-      summary: Create a single-use pairing code (valid 10 minutes)
-      responses:
-        "200":
-          description: The code to type or show as a QR code
+        '200':
+          description: Success
           content:
             application/json:
-              schema:
-                type: object
-                required: [code, expires_at]
-                properties:
-                  code: { type: string }
-                  expires_at: { type: string, format: date-time }
-        "401": { $ref: "#/components/responses/Unauthorized" }
+              schema: { $ref: '#/components/schemas/Status' }
+  /v1/pairing-codes:
+    post:
+      operationId: createPairingCode
+      summary: Create a single-use pairing code (valid 10 minutes)
+      security: [{ adminToken: [] }]
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PairingCode' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/pair:
     post:
-      security: []
+      operationId: pair
       summary: Exchange a pairing code for a per-device token
+      security: []
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [code]
-              properties:
-                code: { type: string }
-                device_name: { type: string }
+            schema: { $ref: '#/components/schemas/PairRequest' }
       responses:
-        "200":
-          description: Token for this device; shown once
+        '200':
+          description: Success
           content:
             application/json:
-              schema:
-                type: object
-                required: [token]
-                properties:
-                  token: { type: string }
-        "400": { description: code missing }
-        "403": { description: code invalid, used or expired }
-        "429": { description: too many attempts from this address }
+              schema: { $ref: '#/components/schemas/PairResponse' }
+        '400': { description: code missing }
+        '403': { description: code invalid, used or expired }
+        '429': { description: too many attempts from this address }
   /v1/devices:
     get:
-      security: [{ adminToken: [] }]
+      operationId: listDevices
       summary: List paired devices
+      security: [{ adminToken: [] }]
       responses:
-        "200":
-          description: Devices
+        '200':
+          description: Success
           content:
             application/json:
-              schema:
-                type: array
-                items: { $ref: "#/components/schemas/Device" }
+              schema: { $ref: '#/components/schemas/DeviceList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/devices/{id}:
+    delete:
+      operationId: revokeDevice
+      summary: Remove a device by id; its token stops working at once
+      security: [{ adminToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: not found }
+  /v1/devices/current:
+    delete:
+      operationId: revokeCurrentDevice
+      summary: Remove the calling device's own access
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/accounts:
+    get:
+      operationId: listAccounts
+      summary: List mail accounts with sync status and capabilities
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      operationId: addAccount
+      summary: Add a mail account; the login is checked with a first read-only sync
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddAccountRequest' }
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '400': { description: invalid account }
+        '409': { description: account already exists }
+        '422': { description: the mail server rejected the login }
+        '502': { description: the mailbox could not be read }
+  /v1/accounts/{id}:
+    delete:
+      operationId: removeAccount
+      summary: Remove an account and its stored mail
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/conversations:
     get:
+      operationId: listConversations
       summary: List conversations, newest activity first
       parameters:
-        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
-        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+        - { name: limit, in: query, required: false, schema: { type: integer } }
+        - { name: offset, in: query, required: false, schema: { type: integer } }
+        - { name: account, in: query, required: false, schema: { type: string } }
       responses:
-        "200":
-          description: Conversations
+        '200':
+          description: Success
           content:
             application/json:
-              schema:
-                type: object
-                required: [conversations]
-                properties:
-                  conversations:
-                    type: array
-                    items: { $ref: "#/components/schemas/Conversation" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
+              schema: { $ref: '#/components/schemas/ConversationList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/conversations/{id}/messages:
     get:
+      operationId: listMessages
       summary: Messages of one conversation, oldest first
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
-        "200":
-          description: Messages
+        '200':
+          description: Success
           content:
             application/json:
-              schema:
-                type: object
-                required: [messages]
-                properties:
-                  messages:
-                    type: array
-                    items: { $ref: "#/components/schemas/Message" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "404": { description: no such conversation }
+              schema: { $ref: '#/components/schemas/MessageList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: not found }
   /v1/search:
     get:
+      operationId: search
       summary: Full-text search over subjects, senders and bodies; every word must match
       parameters:
         - { name: q, in: query, required: true, schema: { type: string } }
-        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: limit, in: query, required: false, schema: { type: integer } }
       responses:
-        "200":
-          description: Matching conversations with a snippet; the match is wrapped in square brackets
+        '200':
+          description: Success
           content:
             application/json:
-              schema:
-                type: object
-                required: [results]
-                properties:
-                  results:
-                    type: array
-                    items:
-                      type: object
-                      required: [conversation, snippet]
-                      properties:
-                        conversation: { $ref: "#/components/schemas/Conversation" }
-                        snippet: { type: string }
-        "400": { description: query has no searchable words }
-        "401": { $ref: "#/components/responses/Unauthorized" }
+              schema: { $ref: '#/components/schemas/SearchResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '400': { description: query has no searchable words }
   /v1/sync:
     post:
-      summary: Sync mail now (read-only IMAP)
+      operationId: sync
+      summary: Sync mail now (read-only)
       responses:
-        "200": { description: synced }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "502": { description: a mail account failed; the error names the cause }
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Status' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { description: a mail account failed; the error names the cause }
 components:
   securitySchemes:
     deviceToken: { type: http, scheme: bearer }
@@ -147,6 +195,28 @@ components:
     Unauthorized:
       description: Missing, wrong or revoked token
   schemas:
+    Status:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string }
+    PairingCode:
+      type: object
+      required: [code, expires_at]
+      properties:
+        code: { type: string }
+        expires_at: { type: string, format: date-time }
+    PairRequest:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string }
+        device_name: { type: string }
+    PairResponse:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string }
     Device:
       type: object
       required: [id, name, created_at, revoked]
@@ -155,18 +225,65 @@ components:
         name: { type: string }
         created_at: { type: string, format: date-time }
         revoked: { type: boolean }
+    DeviceList:
+      type: object
+      required: [devices]
+      properties:
+        devices: { type: array, items: { $ref: '#/components/schemas/Device' } }
+    Capabilities:
+      type: object
+      required: [read_only, send, realtime]
+      properties:
+        read_only: { type: boolean }
+        send: { type: boolean }
+        realtime: { type: boolean }
+    Account:
+      type: object
+      required: [id, name, kind, addr, security, user, folders, last_sync_at, last_error, capabilities]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        kind: { type: string }
+        addr: { type: string }
+        security: { type: string }
+        user: { type: string }
+        folders: { type: array, items: { type: string } }
+        last_sync_at: { type: string, format: date-time }
+        last_error: { type: string }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+    AccountList:
+      type: object
+      required: [accounts]
+      properties:
+        accounts: { type: array, items: { $ref: '#/components/schemas/Account' } }
+    AddAccountRequest:
+      type: object
+      required: [name, addr, user, password]
+      properties:
+        name: { type: string }
+        addr: { type: string }
+        security: { type: string }
+        user: { type: string }
+        password: { type: string }
+        folders: { type: array, items: { type: string } }
     Conversation:
       type: object
-      required: [id, account, subject, participants, last_from, last_at, message_count, snippet]
+      required: [id, account, account_id, subject, participants, last_from, last_at, message_count, snippet]
       properties:
         id: { type: string }
         account: { type: string }
+        account_id: { type: string }
         subject: { type: string }
         participants: { type: array, items: { type: string } }
         last_from: { type: string }
         last_at: { type: string, format: date-time }
         message_count: { type: integer }
         snippet: { type: string }
+    ConversationList:
+      type: object
+      required: [conversations]
+      properties:
+        conversations: { type: array, items: { $ref: '#/components/schemas/Conversation' } }
     Message:
       type: object
       required: [id, from, from_addr, sent_at, subject, body]
@@ -177,3 +294,19 @@ components:
         sent_at: { type: string, format: date-time }
         subject: { type: string }
         body: { type: string }
+    MessageList:
+      type: object
+      required: [messages]
+      properties:
+        messages: { type: array, items: { $ref: '#/components/schemas/Message' } }
+    SearchResult:
+      type: object
+      required: [conversation, snippet]
+      properties:
+        conversation: { $ref: '#/components/schemas/Conversation' }
+        snippet: { type: string }
+    SearchResponse:
+      type: object
+      required: [results]
+      properties:
+        results: { type: array, items: { $ref: '#/components/schemas/SearchResult' } }

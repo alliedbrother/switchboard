@@ -5,11 +5,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"time"
 
-	"github.com/switchboard-app/switchboard/hub/internal/imapsync"
-	"github.com/switchboard-app/switchboard/hub/internal/secret"
+	"github.com/switchboard-app/switchboard/hub/internal/store"
 )
 
 type AccountConfig struct {
@@ -22,12 +23,17 @@ type AccountConfig struct {
 }
 
 type Config struct {
-	Listen       string          `json:"listen"`
-	DataDir      string          `json:"data_dir"`
-	TLSCert      string          `json:"tls_cert"`
-	TLSKey       string          `json:"tls_key"`
-	SyncInterval string          `json:"sync_interval"`
-	Accounts     []AccountConfig `json:"accounts"`
+	Listen        string `json:"listen"`
+	PublicURL     string `json:"public_url"` // address devices use; goes into pairing links
+	DataDir       string `json:"data_dir"`
+	TLSCert       string `json:"tls_cert"`
+	TLSKey        string `json:"tls_key"`
+	MasterKeyFile string `json:"master_key_file"`
+	VaultPath     string `json:"vault_path"`
+	// AllowPlaintextSecrets lets env: and file: references hold passwords. For disposable tests and demos only.
+	AllowPlaintextSecrets bool            `json:"allow_plaintext_secrets"`
+	SyncInterval          string          `json:"sync_interval"`
+	Accounts              []AccountConfig `json:"accounts"`
 }
 
 func Load(path string) (*Config, error) {
@@ -47,8 +53,17 @@ func Load(path string) (*Config, error) {
 	if c.DataDir == "" {
 		return nil, fmt.Errorf("config: data_dir is required")
 	}
+	if c.VaultPath == "" {
+		c.VaultPath = filepath.Join(c.DataDir, "secrets.enc")
+	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return nil, fmt.Errorf("config: tls_cert and tls_key go together")
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, fmt.Errorf("config: public_url must be an http(s) address")
+		}
 	}
 	seen := map[string]bool{}
 	for _, a := range c.Accounts {
@@ -71,16 +86,20 @@ func (c *Config) Interval() time.Duration {
 	return d
 }
 
-// IMAPAccounts resolves every password reference; it fails at start-up, so a
-// wrong credential file is an error and never an empty inbox.
-func (c *Config) IMAPAccounts() ([]imapsync.Account, error) {
-	var out []imapsync.Account
+// StoreAccounts converts the declared accounts; the stable id comes from server and login.
+func (c *Config) StoreAccounts() []store.Account {
+	var out []store.Account
 	for _, a := range c.Accounts {
-		pw, err := secret.Resolve(a.PasswordRef)
-		if err != nil {
-			return nil, fmt.Errorf("account %s: %w", a.Name, err)
+		sec := a.Security
+		if sec == "" {
+			sec = "tls"
 		}
-		out = append(out, imapsync.Account{Name: a.Name, Addr: a.Addr, Security: a.Security, User: a.User, Password: pw, Folders: a.Folders})
+		f := a.Folders
+		if len(f) == 0 {
+			f = []string{"INBOX"}
+		}
+		out = append(out, store.Account{ID: store.AccountID(a.Addr, a.User), Name: a.Name, Kind: "imap", Addr: a.Addr,
+			Security: sec, User: a.User, Folders: f, SecretName: a.PasswordRef})
 	}
-	return out, nil
+	return out
 }

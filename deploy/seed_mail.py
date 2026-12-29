@@ -17,6 +17,6 @@ def send(raw):
     raise SystemExit("GreenMail did not accept mail")
 
 
-for path in sorted(glob.glob("hub/internal/testmail/testdata/*.eml")):
+for path in sorted(glob.glob("hub/internal/mailsim/testdata/*.eml")):
     send(open(path, "rb").read())
 print("seeded")

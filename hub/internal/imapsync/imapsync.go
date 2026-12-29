@@ -13,6 +13,7 @@ import (
 	"html"
 	"io"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,20 +23,38 @@ import (
 	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 
+	"github.com/switchboard-app/switchboard/hub/internal/connector"
 	"github.com/switchboard-app/switchboard/hub/internal/store"
 )
 
 type Account struct {
+	ID       string // stable identity from server and login; keys all stored mail
 	Name     string // label shown in the inbox
 	Addr     string // host:port
-	Security string // "tls", "starttls" or "none" (local test servers only)
+	Security string // "tls", "starttls" or "none" (loopback test servers only)
 	User     string
 	Password string
 	Folders  []string
 }
 
-// maxBody bounds the text kept per message so one huge mail cannot bloat the store.
-const maxBody = 256 << 10
+// maxBody bounds the text kept per message; maxRaw bounds what is fetched, so
+// attachments cannot exhaust memory; batchSize bounds messages in flight.
+const (
+	maxBody   = 256 << 10
+	maxRaw    = 1 << 20
+	batchSize = 25
+)
+
+// Connector reads one IMAP account and never writes to it.
+type Connector struct{ Acct Account }
+
+func (Connector) Kind() string { return "imap" }
+func (Connector) Capabilities() connector.Capabilities {
+	return connector.Capabilities{ReadOnly: true}
+}
+func (c Connector) Sync(ctx context.Context, st *store.Store) (int, error) {
+	return Sync(ctx, c.Acct, st)
+}
 
 func dial(a Account) (*imapclient.Client, error) {
 	opts := &imapclient.Options{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
@@ -50,9 +69,15 @@ func dial(a Account) (*imapclient.Client, error) {
 	return nil, fmt.Errorf("unknown security %q", a.Security)
 }
 
+// AuthError marks a rejected login, so apps can tell a wrong password from an empty mailbox.
+type AuthError struct{ Err error }
+
+func (e *AuthError) Error() string { return "login rejected: " + e.Err.Error() }
+func (e *AuthError) Unwrap() error { return e.Err }
+
 // Sync fetches messages newer than the stored position for each folder and
 // reports how many were added. A failing folder stops the sync with its error;
-// folders already stored stay.
+// its position stays at the last message that was stored.
 func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
 	c, err := dial(a)
 	if err != nil {
@@ -60,7 +85,7 @@ func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
 	}
 	defer c.Close()
 	if err := c.Login(a.User, a.Password).Wait(); err != nil {
-		return 0, fmt.Errorf("login: %w", err)
+		return 0, &AuthError{err}
 	}
 	defer func() { c.Logout().Wait() }()
 	folders := a.Folders
@@ -72,7 +97,7 @@ func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		n, err := syncFolder(c, a, f, st)
+		n, err := syncFolder(ctx, c, a, f, st)
 		total += n
 		if err != nil {
 			return total, fmt.Errorf("folder %s: %w", f, err)
@@ -81,78 +106,146 @@ func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
 	return total, nil
 }
 
-func syncFolder(c *imapclient.Client, a Account, folder string, st *store.Store) (int, error) {
+func syncFolder(ctx context.Context, c *imapclient.Client, a Account, folder string, st *store.Store) (int, error) {
 	sel, err := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
 	if err != nil {
 		return 0, err
 	}
-	validity, last, err := st.SyncPosition(a.Name, folder)
+	validity, last, err := st.SyncPosition(a.ID, folder)
 	if err != nil {
 		return 0, err
 	}
-	if validity != 0 && validity != sel.UIDValidity {
-		if err := st.ResetFolder(a.Name, folder); err != nil {
+	// When the server renumbered the folder, the replacement is staged beside
+	// the old mail and switched in only after it was fetched completely.
+	rebuild := validity != 0 && validity != sel.UIDValidity
+	if rebuild {
+		last = 0
+		if err := st.BeginRebuild(a.ID, folder); err != nil {
 			return 0, err
 		}
-		last = 0
+	}
+	finish := func(lastUID uint32) error {
+		if rebuild {
+			return st.CommitRebuild(a.ID, folder, sel.UIDValidity, lastUID)
+		}
+		return st.SetSyncPosition(a.ID, folder, sel.UIDValidity, lastUID)
 	}
 	if sel.NumMessages == 0 {
-		return 0, st.SetSyncPosition(a.Name, folder, sel.UIDValidity, last)
+		return 0, finish(last)
 	}
+
 	var set imap.UIDSet
 	set.AddRange(imap.UID(last+1), 0) // last+1:*
-	section := &imap.FetchItemBodySection{Peek: true}
-	cmd := c.Fetch(set, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{section}})
-	bufs, err := cmd.Collect()
+	found, err := c.UIDSearch(&imap.SearchCriteria{UID: []imap.UIDSet{set}}, nil).Wait()
 	if err != nil {
 		return 0, err
 	}
-	added := 0
-	maxUID := last
-	// "N:*" always returns the newest message even when it is older than N.
-	for _, b := range sortByUID(bufs) {
-		if uint32(b.UID) <= last {
-			continue
+	var uids []imap.UID
+	for _, u := range found.AllUIDs() {
+		// "N:*" always includes the newest message even when it is older than N.
+		if uint32(u) > last {
+			uids = append(uids, u)
 		}
-		m, err := parse(a.Name, folder, sel.UIDValidity, uint32(b.UID), b.FindBodySection(section), st)
-		if err != nil {
-			// A message that cannot be parsed is skipped, not fatal for the inbox.
-			maxUID = max(maxUID, uint32(b.UID))
-			continue
-		}
-		ok, err := st.AddMessage(m)
-		if err != nil {
-			return added, err
-		}
-		if ok {
-			added++
-		}
-		maxUID = max(maxUID, uint32(b.UID))
 	}
-	return added, st.SetSyncPosition(a.Name, folder, sel.UIDValidity, maxUID)
+	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+
+	added, maxUID := 0, last
+	// A failure leaves the position at the last stored message (live folders) so
+	// the next sync retries the rest; a rebuild commits nothing until complete.
+	fail := func(err error) (int, error) {
+		if !rebuild && maxUID > last {
+			st.SetSyncPosition(a.ID, folder, sel.UIDValidity, maxUID)
+		}
+		return added, err
+	}
+	for len(uids) > 0 {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		n := min(batchSize, len(uids))
+		batch := uids[:n]
+		uids = uids[n:]
+		var bs imap.UIDSet
+		for _, u := range batch {
+			bs.AddNum(u)
+		}
+		section := &imap.FetchItemBodySection{Peek: true, Partial: &imap.SectionPartial{Offset: 0, Size: maxRaw}}
+		bufs, err := c.Fetch(bs, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{section}}).Collect()
+		if err != nil {
+			return fail(err)
+		}
+		sort.Slice(bufs, func(i, j int) bool { return bufs[i].UID < bufs[j].UID })
+		for _, b := range bufs {
+			var raw []byte
+			if len(b.BodySection) > 0 {
+				raw = b.BodySection[0].Bytes
+			}
+			m, refs, perr := parse(a.ID, folder, sel.UIDValidity, uint32(b.UID), raw)
+			if perr == nil {
+				m.Staged = rebuild
+				ok, err := file(st, m, refs)
+				if err != nil {
+					return fail(err)
+				}
+				if ok {
+					added++
+				}
+			}
+			// A message that cannot be parsed is skipped; a storage failure above is not.
+			maxUID = max(maxUID, uint32(b.UID))
+		}
+	}
+	return added, finish(maxUID)
 }
 
-func sortByUID(b []*imapclient.FetchMessageBuffer) []*imapclient.FetchMessageBuffer {
-	out := append([]*imapclient.FetchMessageBuffer(nil), b...)
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].UID < out[j-1].UID; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
+// file stores the message under its thread and merges provisional threads of
+// replies that arrived before it.
+func file(st *store.Store, m store.Message, refs []string) (bool, error) {
+	key := ""
+	for _, r := range refs {
+		k, err := st.ThreadKeyFor(m.Account, r)
+		if err != nil {
+			return false, err
+		}
+		if k != "" {
+			key = k
+			break
 		}
 	}
-	return out
+	switch {
+	case key != "":
+	case len(refs) > 0:
+		key = refs[0]
+	case m.MessageID != "":
+		key = m.MessageID
+	default:
+		key = fmt.Sprintf("uid:%s:%d:%d", m.Folder, m.UIDValidity, m.UID)
+	}
+	m.ThreadKey = key
+	ok, err := st.AddMessage(m)
+	if err != nil {
+		return false, err
+	}
+	if m.MessageID != "" {
+		// Replies filed under this message's id before it arrived join its thread.
+		err = st.JoinThread(m.Account, m.MessageID, key)
+	}
+	return ok, err
 }
 
 func init() { message.CharsetReader = charset.Reader }
 
 var tagRE = regexp.MustCompile(`(?s)<(script|style)[^>]*>.*?</(script|style)>|<[^>]+>`)
 
-func parse(account, folder string, validity, uid uint32, raw []byte, st *store.Store) (store.Message, error) {
+// parse reads one message without touching the store; refs are the ids it
+// replies to, root first. An error means the message itself is malformed.
+func parse(account, folder string, validity, uid uint32, raw []byte) (store.Message, []string, error) {
 	if raw == nil {
-		return store.Message{}, errors.New("no body")
+		return store.Message{}, nil, errors.New("no body")
 	}
 	mr, err := mail.CreateReader(strings.NewReader(string(raw)))
 	if mr == nil {
-		return store.Message{}, err
+		return store.Message{}, nil, err
 	}
 	h := mr.Header
 	m := store.Message{Account: account, Folder: folder, UIDValidity: validity, UID: uid}
@@ -193,9 +286,8 @@ func parse(account, folder string, validity, uid uint32, raw []byte, st *store.S
 	}
 	m.Body = strings.TrimSpace(strings.ToValidUTF8(m.Body, ""))
 	m.Subject = strings.ToValidUTF8(m.Subject, "")
-
-	m.ThreadKey, err = threadKey(account, h, m, st)
-	return m, err
+	refs := append(ids(h.Get("References")), ids(h.Get("In-Reply-To"))...)
+	return m, refs, nil
 }
 
 func ids(v string) []string {
@@ -206,28 +298,4 @@ func ids(v string) []string {
 		}
 	}
 	return out
-}
-
-// threadKey joins a reply to its thread through References or In-Reply-To
-// and otherwise starts a thread keyed by the message's own id. The first
-// reference is the thread root, so a reply that arrives before its parent
-// still lands in the parent's thread once the parent syncs.
-func threadKey(account string, h mail.Header, m store.Message, st *store.Store) (string, error) {
-	refs := append(ids(h.Get("References")), ids(h.Get("In-Reply-To"))...)
-	for _, r := range refs {
-		k, err := st.ThreadKeyFor(account, r)
-		if err != nil {
-			return "", err
-		}
-		if k != "" {
-			return k, nil
-		}
-	}
-	if len(refs) > 0 {
-		return refs[0], nil
-	}
-	if m.MessageID != "" {
-		return m.MessageID, nil
-	}
-	return fmt.Sprintf("uid:%s:%d:%d", m.Folder, m.UIDValidity, m.UID), nil
 }

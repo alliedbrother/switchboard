@@ -2,46 +2,55 @@ package imapsync
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/switchboard-app/switchboard/hub/internal/store"
 	"github.com/switchboard-app/switchboard/hub/internal/testmail"
 )
 
-// Intent: "a mail account lists conversations" (SCR-34 piece 1), read-only IMAP.
+// Intent: "a mail account lists conversations" (SCR-34 piece 1) through a read-only IMAP
+// connector, plus the review findings on rebuilds, identity, threading and storage failures.
 
-func setup(t *testing.T) (*testmail.Server, *store.Store, Account) {
+const acctID = "acct1"
+
+func setup(t *testing.T) (*testmail.Server, *store.Store, Account, string) {
 	t.Helper()
 	srv := testmail.Start(t)
-	st, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	path := filepath.Join(t.TempDir(), "hub.db")
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return srv, st, Account{Name: "personal", Addr: srv.Addr, Security: "none", User: testmail.User, Password: testmail.Password}
+	st.AddAccount(store.Account{ID: acctID, Name: "personal", Kind: "imap", Addr: srv.Addr, Security: "none", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:x"})
+	return srv, st, Account{ID: acctID, Name: "personal", Addr: srv.Addr, Security: "none", User: testmail.User, Password: testmail.Password}, path
+}
+
+func sync(t *testing.T, a Account, st *store.Store) int {
+	t.Helper()
+	n, err := Sync(context.Background(), a, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func TestSyncGroupsMailIntoConversations(t *testing.T) {
-	srv, st, acct := setup(t)
+	srv, st, acct, _ := setup(t)
 	srv.AppendFixtures()
-
-	n, err := Sync(context.Background(), acct, st)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != 6 {
+	if n := sync(t, acct, st); n != 6 {
 		t.Fatalf("added %d messages, want 6", n)
 	}
-	convs, err := st.Conversations(50, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	convs, _ := st.Conversations("", 50, 0)
 	// Three lease messages form one thread; the other three mails are alone: 4 conversations.
 	if len(convs) != 4 {
 		t.Fatalf("got %d conversations, want 4: %+v", len(convs), convs)
 	}
-	if got := convs[0]; got.Subject != "Lease renewal for Maple Street" || got.Count != 3 || got.LastFrom != "Priya Raman" {
+	if got := convs[0]; got.Subject != "Lease renewal for Maple Street" || got.Count != 3 || got.LastFrom != "Priya Raman" || got.Account != "personal" {
 		t.Errorf("newest conversation = %+v", got)
 	}
 	var cafe, bank, noID bool
@@ -60,16 +69,23 @@ func TestSyncGroupsMailIntoConversations(t *testing.T) {
 	}
 }
 
-func TestSyncNeverChangesTheMailbox(t *testing.T) {
-	srv, st, acct := setup(t)
-	srv.AppendFixtures()
-	before := srv.Flags()
-	if _, err := Sync(context.Background(), acct, st); err != nil {
-		t.Fatal(err)
+func TestConnectorIsReadOnlyAndReportsIt(t *testing.T) {
+	c := Connector{}
+	if !c.Capabilities().ReadOnly || c.Capabilities().Send || c.Kind() != "imap" {
+		t.Errorf("capabilities = %+v kind %q", c.Capabilities(), c.Kind())
 	}
+}
+
+func TestSyncNeverChangesTheMailbox(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.AppendFixtures()
+	if len(srv.Flags()) != 6 {
+		t.Fatal("fixture count")
+	}
+	sync(t, acct, st)
 	after := srv.Flags()
-	if len(after) != 6 || len(before) != 6 {
-		t.Fatalf("message count changed: before %d, after %d", len(before), len(after))
+	if len(after) != 6 {
+		t.Fatalf("message count changed to %d", len(after))
 	}
 	for uid, f := range after {
 		if len(f) != 0 {
@@ -79,45 +95,137 @@ func TestSyncNeverChangesTheMailbox(t *testing.T) {
 }
 
 func TestResyncAddsOnlyNewMail(t *testing.T) {
-	srv, st, acct := setup(t)
+	srv, st, acct, _ := setup(t)
 	srv.AppendFixtures()
-	if _, err := Sync(context.Background(), acct, st); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := Sync(context.Background(), acct, st); err != nil || n != 0 {
-		t.Fatalf("second sync added %d (err %v), want 0", n, err)
+	sync(t, acct, st)
+	if n := sync(t, acct, st); n != 0 {
+		t.Fatalf("second sync added %d, want 0", n)
 	}
 	srv.Append([]byte("From: Priya Raman <priya@example.net>\r\nSubject: Re: Lease renewal for Maple Street\r\nMessage-ID: <lease-4@example.net>\r\nIn-Reply-To: <lease-3@example.net>\r\nDate: Wed, 16 Dec 2026 10:00:00 -0500\r\n\r\nGarage fee is waived.\r\n"))
-	n, err := Sync(context.Background(), acct, st)
-	if err != nil || n != 1 {
-		t.Fatalf("third sync added %d (err %v), want 1", n, err)
+	if n := sync(t, acct, st); n != 1 {
+		t.Fatalf("third sync added %d, want 1", n)
 	}
-	convs, _ := st.Conversations(50, 0)
+	convs, _ := st.Conversations("", 50, 0)
 	if len(convs) != 4 || convs[0].Count != 4 {
 		t.Errorf("new reply should join the lease thread: %+v", convs)
 	}
 }
 
-func TestReplyArrivingBeforeItsParentJoinsTheThread(t *testing.T) {
-	srv, st, acct := setup(t)
-	srv.Append([]byte("From: b@example.net\r\nSubject: Re: Plan\r\nMessage-ID: <b@x>\r\nReferences: <a@x>\r\nDate: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\nreply\r\n"))
+func TestReverseOrderReplyChainJoinsOneThread(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	// Delivered newest first; the grandchild names only its direct parent.
+	srv.Append([]byte("From: c@example.net\r\nSubject: Re: Re: Plan\r\nMessage-ID: <c@x>\r\nIn-Reply-To: <b@x>\r\nDate: Wed, 02 Dec 2026 10:00:00 +0000\r\n\r\ngrandchild\r\n"))
+	srv.Append([]byte("From: b@example.net\r\nSubject: Re: Plan\r\nMessage-ID: <b@x>\r\nIn-Reply-To: <a@x>\r\nReferences: <a@x>\r\nDate: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\nreply\r\n"))
 	srv.Append([]byte("From: a@example.net\r\nSubject: Plan\r\nMessage-ID: <a@x>\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\n\r\noriginal\r\n"))
-	if _, err := Sync(context.Background(), acct, st); err != nil {
-		t.Fatal(err)
-	}
-	convs, _ := st.Conversations(10, 0)
-	if len(convs) != 1 || convs[0].Count != 2 || convs[0].Subject != "Plan" {
-		t.Errorf("want one 2-message thread titled Plan, got %+v", convs)
+	sync(t, acct, st)
+	convs, _ := st.Conversations("", 10, 0)
+	if len(convs) != 1 || convs[0].Count != 3 || convs[0].Subject != "Plan" {
+		t.Errorf("want one 3-message thread titled Plan, got %+v", convs)
 	}
 }
 
-func TestWrongPasswordFailsWithoutStoringAnything(t *testing.T) {
-	_, st, acct := setup(t)
-	acct.Password = "wrong"
-	if _, err := Sync(context.Background(), acct, st); err == nil {
-		t.Fatal("expected a login error")
+func TestSameMessageInTwoFoldersIsCountedOnce(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	raw := []byte("From: a@example.net\r\nSubject: Receipt\r\nMessage-ID: <r@x>\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\n\r\nreceipt text\r\n")
+	srv.Append(raw)
+	srv.AppendTo("Archive", raw)
+	acct.Folders = []string{"INBOX", "Archive"}
+	if n := sync(t, acct, st); n != 1 {
+		t.Errorf("added %d, want 1 for one message in two folders", n)
 	}
-	if convs, _ := st.Conversations(10, 0); len(convs) != 0 {
+	if h, _ := st.Search("receipt", 10); len(h) != 1 || h[0].Conversation.Count != 1 {
+		t.Errorf("search = %+v", h)
+	}
+}
+
+func TestMalformedMailIsSkippedAndLaterMailStillSyncs(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.Append([]byte("\x00\x01 this is not a mail message at all"))
+	srv.Append([]byte("From: a@example.net\r\nSubject: After the bad one\r\nMessage-ID: <ok@x>\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\n\r\nfine\r\n"))
+	if _, err := Sync(context.Background(), acct, st); err != nil {
+		t.Fatalf("malformed mail failed the sync: %v", err)
+	}
+	if h, _ := st.Search("fine", 10); len(h) != 1 {
+		t.Errorf("good mail after a malformed one is missing: %+v", h)
+	}
+	if n := sync(t, acct, st); n != 0 {
+		t.Errorf("malformed mail is retried forever: second sync added %d", n)
+	}
+}
+
+func TestUIDValidityChangeReplacesFolderOnlyAfterFetchSucceeds(t *testing.T) {
+	srv, st, acct, path := setup(t)
+	srv.AppendFixtures()
+	sync(t, acct, st)
+	// Pretend the folder was synced under another validity: the server's number now differs.
+	st.SetSyncPosition(acctID, "INBOX", 99, 6)
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE messages SET uidvalidity=99`); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Sync(ctx, acct, st); err == nil {
+		t.Fatal("cancelled rebuild should fail")
+	}
+	if h, _ := st.Search("quokka", 10); len(h) != 1 {
+		t.Error("a failed rebuild removed mail that was readable before")
+	}
+	if n, _ := st.MessageCount(); n != 6 {
+		t.Errorf("count = %d after failed rebuild, want 6", n)
+	}
+
+	if _, err := Sync(context.Background(), acct, st); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := st.MessageCount(); n != 6 {
+		t.Errorf("count = %d after successful rebuild, want 6 (replaced, not doubled)", n)
+	}
+	if v, last, _ := st.SyncPosition(acctID, "INBOX"); v != 1 || last != 6 {
+		t.Errorf("position = %d/%d, want 1/6", v, last)
+	}
+}
+
+func TestStorageFailureStopsTheSyncAndKeepsTheCursorBehind(t *testing.T) {
+	srv, st, acct, path := setup(t)
+	srv.Append([]byte("From: a@example.net\r\nSubject: First\r\nMessage-ID: <1@x>\r\nDate: Mon, 30 Nov 2026 10:00:00 +0000\r\n\r\none\r\n"))
+	sync(t, acct, st)
+	srv.Append([]byte("From: a@example.net\r\nSubject: Second\r\nMessage-ID: <2@x>\r\nIn-Reply-To: <1@x>\r\nDate: Tue, 01 Dec 2026 10:00:00 +0000\r\n\r\ntwo\r\n"))
+	// A transient storage fault: the lookup table disappears under the sync.
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`ALTER TABLE messages RENAME TO messages_away`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(context.Background(), acct, st); err == nil {
+		t.Fatal("a failed storage lookup must fail the sync, not drop the message")
+	}
+	raw.Exec(`ALTER TABLE messages_away RENAME TO messages`)
+	if n := sync(t, acct, st); n != 1 {
+		t.Errorf("after the fault cleared, sync added %d, want the 1 message that was not stored", n)
+	}
+	if h, _ := st.Search("two", 10); len(h) != 1 || h[0].Conversation.Count != 2 {
+		t.Errorf("message lost or misfiled: %+v", h)
+	}
+}
+
+func TestWrongPasswordIsAuthErrorAndStoresNothing(t *testing.T) {
+	_, st, acct, _ := setup(t)
+	acct.Password = "wrong"
+	_, err := Sync(context.Background(), acct, st)
+	var ae *AuthError
+	if !errors.As(err, &ae) || !strings.Contains(err.Error(), "login rejected") {
+		t.Fatalf("err = %v, want AuthError", err)
+	}
+	if convs, _ := st.Conversations("", 10, 0); len(convs) != 0 {
 		t.Errorf("stored %d conversations after failed login", len(convs))
 	}
 }

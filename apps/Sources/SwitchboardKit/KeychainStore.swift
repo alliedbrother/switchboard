@@ -1,44 +1,42 @@
 import Foundation
 import Security
 
-/// Stores the device token in the macOS/iOS Keychain; the hub URL is not secret.
+/// Stores the hub address and device token as one Keychain item, so the token
+/// can never be paired with an address it was not issued for, and a failed
+/// write leaves the previous pairing in place.
 public final class KeychainStore: CredentialStore, @unchecked Sendable {
     private let service: String
-    private let defaults: UserDefaults
 
-    public init(service: String = "app.switchboard.device", defaults: UserDefaults = .standard) {
-        self.service = service
-        self.defaults = defaults
+    public init(service: String = "app.switchboard.device") { self.service = service }
+
+    private var key: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "hub-pairing"]
     }
 
-    private var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "hub-token"]
-    }
+    private struct Item: Codable { let hub: URL; let token: String }
 
     public func load() -> (hub: URL, token: String)? {
-        var q = query
+        var q = key
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data, let token = String(data: data, encoding: .utf8),
-              let hub = defaults.string(forKey: service + ".hub").flatMap(URL.init(string:))
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data,
+              let item = try? JSONDecoder().decode(Item.self, from: data), TransportPolicy.allows(item.hub)
         else { return nil }
-        return (hub, token)
+        return (item.hub, item.token)
     }
 
     public func save(hub: URL, token: String) throws {
-        SecItemDelete(query as CFDictionary)
-        var q = query
-        q[kSecValueData as String] = Data(token.utf8)
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(q as CFDictionary, nil)
-        guard status == errSecSuccess else { throw HubError.badRequest("Keychain refused the token (\(status))") }
-        defaults.set(hub.absoluteString, forKey: service + ".hub")
+        let data = try JSONEncoder().encode(Item(hub: hub, token: token))
+        var status = SecItemUpdate(key as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = key
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw HubError.badRequest("The Keychain refused the pairing (\(status)).") }
     }
 
-    public func clear() {
-        SecItemDelete(query as CFDictionary)
-        defaults.removeObject(forKey: service + ".hub")
-    }
+    public func clear() { SecItemDelete(key as CFDictionary) }
 }

@@ -1,0 +1,22 @@
+{
+ "accounts": [
+  {
+   "id": "6e7c365e794e",
+   "name": "Personal",
+   "kind": "imap",
+   "addr": "127.0.0.1:52650",
+   "security": "none",
+   "user": "sai@example.org",
+   "folders": [
+    "INBOX"
+   ],
+   "last_sync_at": "2026-12-29T21:13:23Z",
+   "last_error": "",
+   "capabilities": {
+    "read_only": true,
+    "send": false,
+    "realtime": false
+   }
+  }
+ ]
+}

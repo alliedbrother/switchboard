@@ -1,0 +1,99 @@
+// Package hubapp assembles a running hub from its configuration.
+package hubapp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/switchboard-app/switchboard/hub/internal/api"
+	"github.com/switchboard-app/switchboard/hub/internal/config"
+	"github.com/switchboard-app/switchboard/hub/internal/hub"
+	"github.com/switchboard-app/switchboard/hub/internal/secret"
+	"github.com/switchboard-app/switchboard/hub/internal/store"
+)
+
+type App struct {
+	Cfg        *config.Config
+	Store      *store.Store
+	Vault      *secret.Vault
+	Hub        *hub.Hub
+	AdminToken string
+}
+
+// Open prepares the store and vault. The vault is required: it holds account
+// passwords and the admin token, so none of them sit in plaintext.
+func Open(cfg *config.Config) (*App, error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	if cfg.MasterKeyFile == "" {
+		return nil, fmt.Errorf("config: master_key_file is required (create one with: switchboard-hub keygen -out FILE)")
+	}
+	key, err := secret.LoadMasterKey(cfg.MasterKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	v, err := secret.OpenVault(cfg.VaultPath, key)
+	if err != nil {
+		return nil, err
+	}
+	st, err := store.Open(filepath.Join(cfg.DataDir, "hub.db"))
+	if err != nil {
+		return nil, err
+	}
+	h := &hub.Hub{Store: st, Vault: v, Resolver: secret.Resolver{Vault: v, AllowPlaintext: cfg.AllowPlaintextSecrets}}
+	if err := h.Seed(cfg.StoreAccounts()); err != nil {
+		st.Close()
+		return nil, err
+	}
+	if err := h.CheckSecrets(); err != nil {
+		st.Close()
+		return nil, err
+	}
+	admin, ok, err := v.Get("admin-token")
+	if err == nil && !ok {
+		raw := make([]byte, 32)
+		rand.Read(raw)
+		admin = hex.EncodeToString(raw)
+		err = v.Set("admin-token", admin)
+	}
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	return &App{Cfg: cfg, Store: st, Vault: v, Hub: h, AdminToken: admin}, nil
+}
+
+func (a *App) Close() { a.Store.Close() }
+
+func (a *App) Handler() http.Handler {
+	return (&api.Server{Store: a.Store, Backend: a.Hub, AdminToken: a.AdminToken}).Handler()
+}
+
+// SyncLoop syncs now and then on every interval until ctx ends. A failing
+// account is recorded on the account and shown by GET /v1/accounts.
+func (a *App) SyncLoop(ctx context.Context) {
+	run := func() {
+		if err := a.Hub.SyncAll(ctx); err != nil {
+			log.Printf("sync: %v", err)
+		}
+	}
+	run()
+	t := time.NewTicker(a.Cfg.Interval())
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			run()
+		}
+	}
+}

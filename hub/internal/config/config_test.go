@@ -3,11 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-// Intent: a wrong credential reference is a start-up error, never an empty inbox (SCR-34 piece 1).
+// Intent: a bad configuration stops the hub at start-up, never leaving an empty inbox (SCR-34 piece 1).
 
 func write(t *testing.T, s string) string {
 	p := filepath.Join(t.TempDir(), "hub.json")
@@ -15,18 +14,23 @@ func write(t *testing.T, s string) string {
 	return p
 }
 
-func TestLoadDefaultsAndAccounts(t *testing.T) {
-	t.Setenv("SB_PW", "x")
-	c, err := Load(write(t, `{"data_dir":"/data","accounts":[{"name":"personal","addr":"imap.example.org:993","user":"sai@example.org","password_ref":"env:SB_PW"}]}`))
+func TestLoadDefaultsAndStableAccountIdentity(t *testing.T) {
+	c, err := Load(write(t, `{"data_dir":"/data","accounts":[{"name":"personal","addr":"imap.example.org:993","user":"sai@example.org","password_ref":"vault:imap-1"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Listen != "127.0.0.1:8443" {
-		t.Errorf("listen default = %q", c.Listen)
+	if c.Listen != "127.0.0.1:8443" || c.VaultPath != "/data/secrets.enc" {
+		t.Errorf("defaults: listen=%q vault=%q", c.Listen, c.VaultPath)
 	}
-	as, err := c.IMAPAccounts()
-	if err != nil || len(as) != 1 || as[0].Password != "x" {
-		t.Errorf("accounts = %+v, %v", as, err)
+	as := c.StoreAccounts()
+	if len(as) != 1 || as[0].Security != "tls" || as[0].SecretName != "vault:imap-1" || as[0].Folders[0] != "INBOX" {
+		t.Errorf("accounts = %+v", as)
+	}
+	// Renaming the label keeps the identity; a different login changes it.
+	c2, _ := Load(write(t, `{"data_dir":"/data","accounts":[{"name":"work","addr":"imap.example.org:993","user":"sai@example.org","password_ref":"vault:x"},{"name":"personal","addr":"imap.example.org:993","user":"other@example.org","password_ref":"vault:y"}]}`))
+	got := c2.StoreAccounts()
+	if got[0].ID != as[0].ID || got[1].ID == as[0].ID {
+		t.Errorf("ids: renamed=%s same login=%s, reused name with other login=%s", got[0].ID, as[0].ID, got[1].ID)
 	}
 }
 
@@ -35,22 +39,13 @@ func TestLoadRejectsBrokenConfigs(t *testing.T) {
 		"no data dir":      `{}`,
 		"unknown key":      `{"data_dir":"/d","password":"oops"}`,
 		"half tls":         `{"data_dir":"/d","tls_cert":"c.pem"}`,
-		"duplicate name":   `{"data_dir":"/d","accounts":[{"name":"a","addr":"h:1","user":"u","password_ref":"env:X"},{"name":"a","addr":"h:1","user":"u","password_ref":"env:X"}]}`,
+		"bad public url":   `{"data_dir":"/d","public_url":"hub.example.net"}`,
+		"duplicate name":   `{"data_dir":"/d","accounts":[{"name":"a","addr":"h:1","user":"u","password_ref":"vault:X"},{"name":"a","addr":"h:1","user":"v","password_ref":"vault:X"}]}`,
 		"missing password": `{"data_dir":"/d","accounts":[{"name":"a","addr":"h:1","user":"u"}]}`,
 	}
 	for name, body := range cases {
 		if _, err := Load(write(t, body)); err == nil {
 			t.Errorf("%s: want error", name)
 		}
-	}
-}
-
-func TestUnresolvableSecretFailsStartup(t *testing.T) {
-	c, err := Load(write(t, `{"data_dir":"/d","accounts":[{"name":"a","addr":"h:1","user":"u","password_ref":"file:/no/such/secret"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.IMAPAccounts(); err == nil || !strings.Contains(err.Error(), "account a") {
-		t.Errorf("err = %v, want one naming account a", err)
 	}
 }

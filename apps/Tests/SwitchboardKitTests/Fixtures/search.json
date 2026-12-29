@@ -1,19 +1,20 @@
 {
-    "results": [
-        {
-            "conversation": {
-                "id": "93f33f08374808440ef08747",
-                "account": "personal",
-                "subject": "Caf\u00e9 meetup on Saturday",
-                "participants": [
-                    "Ren\u00e9e Dubois"
-                ],
-                "last_from": "Ren\u00e9e Dubois",
-                "last_at": "2026-12-12T17:30:00Z",
-                "message_count": 1,
-                "snippet": "See you at the caf\u00e9 at noon. Bring the quokka sketches!"
-            },
-            "snippet": "See you at the caf\u00e9 at noon. Bring the [quokka] sketches!"
-        }
-    ]
+ "results": [
+  {
+   "conversation": {
+    "id": "fd4a1b3adeb1f1902602b6a3",
+    "account": "Personal",
+    "account_id": "6e7c365e794e",
+    "subject": "Café meetup on Saturday",
+    "participants": [
+     "Renée Dubois"
+    ],
+    "last_from": "Renée Dubois",
+    "last_at": "2026-12-12T17:30:00Z",
+    "message_count": 1,
+    "snippet": "See you at the café at noon. Bring the quokka sketches!"
+   },
+   "snippet": "See you at the café at noon. Bring the [quokka] sketches!"
+  }
+ ]
 }
