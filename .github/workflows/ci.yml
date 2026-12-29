@@ -10,6 +10,13 @@ jobs:
       - run: cd hub && gofmt -l . | (! grep .) && go vet ./... && go test -count=1 ./...
       # The generated Swift and Kotlin clients must match api/openapi.yaml exactly.
       - run: cd hub && go run ./cmd/genclient && git diff --exit-code -- ../apps/Sources/SwitchboardKit/Generated ../clients
+      # The generated Kotlin client decodes the documented payloads and reaches every route with its
+      # credential, against a disposable hub; no Android app or emulator is involved.
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - run: cd hub && go build -o "$RUNNER_TEMP/testhub" ./cmd/testhub
+      - run: cd clients/kotlin && SWITCHBOARD_TESTHUB="$RUNNER_TEMP/testhub" gradle test --no-daemon
       - run: docker build -t switchboard-hub hub
       # Native and Docker hubs must serve the same inbox, and Docker must reject a wrong mail password.
       - run: deploy/compare.sh "$RUNNER_TEMP/compare"
