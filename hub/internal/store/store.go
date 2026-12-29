@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -57,7 +58,10 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT NOT NULL,
   UNIQUE(account, folder, uidvalidity, uid)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS messages_identity ON messages(account, message_id, live) WHERE message_id != '';
+-- A message is indexed once per account while visible; a staged copy is unique only within the folder being
+-- rebuilt, so one folder's abandoned rebuild cannot block another folder from staging the same message.
+DROP INDEX IF EXISTS messages_identity;
+CREATE UNIQUE INDEX IF NOT EXISTS messages_identity_v2 ON messages(account, message_id, live, (CASE WHEN live=0 THEN folder ELSE '' END)) WHERE message_id != '';
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(account, thread_key);
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -89,7 +93,22 @@ func Open(path string) (*Store, error) {
 	}
 	// One connection keeps SQLite from returning SQLITE_BUSY between sync and API writes.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	// One transaction: the live insert trigger is dropped and recreated, and another process opening the
+	// same file must never see the gap, where mail would be stored without a search row.
+	// BEGIN IMMEDIATE takes the write lock up front, so busy_timeout applies while another process writes.
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err == nil {
+		if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err == nil {
+			if _, err = conn.ExecContext(ctx, schema); err == nil {
+				_, err = conn.ExecContext(ctx, "COMMIT")
+			} else {
+				conn.ExecContext(ctx, "ROLLBACK")
+			}
+		}
+		conn.Close()
+	}
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
@@ -340,8 +359,8 @@ func addMessage(x execer, m Message) (bool, error) {
 	}
 	_, err = x.Exec(`INSERT OR IGNORE INTO folder_refs(account, message_id, folder, uidvalidity, uid, live)
 	 SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM messages WHERE account=? AND message_id=? AND live=?
-	   AND NOT (folder=? AND uidvalidity=? AND uid=?))`,
-		m.Account, m.MessageID, m.Folder, m.UIDValidity, m.UID, live, m.Account, m.MessageID, live, m.Folder, m.UIDValidity, m.UID)
+	   AND (live=1 OR folder=?) AND NOT (folder=? AND uidvalidity=? AND uid=?))`,
+		m.Account, m.MessageID, m.Folder, m.UIDValidity, m.UID, live, m.Account, m.MessageID, live, m.Folder, m.Folder, m.UIDValidity, m.UID)
 	return false, err
 }
 

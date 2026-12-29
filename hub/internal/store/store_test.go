@@ -592,3 +592,78 @@ func TestRebuildStaysInsideItsFolderAndOutOfLiveSearch(t *testing.T) {
 		t.Errorf("committed rebuild is not searchable: %+v", hits)
 	}
 }
+
+// Intent (review finding "uid-rebuild-isolation-and-dedup"): two folders that each left the same
+// Message-ID staged by an abandoned rebuild do not block each other; each folder can stage it again and
+// publish it, and the message is indexed once.
+func TestTwoFoldersCanStageTheSameMessageID(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	stage := func(folder string, uid uint32) {
+		m := msg(uid, "T", "Shared", "pelican", time.Now())
+		m.Folder, m.UIDValidity, m.Staged = folder, 9, true
+		if err := s.BeginRebuild("acct1", folder); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := s.AddMessage(m); err != nil || !ok {
+			t.Fatalf("%s staged the shared message: added=%v err=%v", folder, ok, err)
+		}
+	}
+	stage("Archive", 1) // abandoned: never committed
+	stage("INBOX", 1)
+	if err := s.CommitRebuild("acct1", "INBOX", 9, 1); err != nil {
+		t.Fatal(err)
+	}
+	if hits, _ := s.Search("pelican", 10); len(hits) != 1 {
+		t.Fatalf("after INBOX committed: %d hits, want the one message", len(hits))
+	}
+	if n, _ := s.MessageCount(); n != 1 {
+		t.Errorf("stored %d rows, want 1", n)
+	}
+}
+
+// Intent (review finding "fts-schema-open-race"): opening the database in another connection while mail is
+// being stored never leaves mail without a search row.
+func TestOpeningTheDatabaseNeverLeavesMailUnsearchable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.AddAccount(Account{ID: "acct1", Name: "acct1", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:x"}); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	opened := make(chan error, 1)
+	go func() {
+		defer close(opened)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			o, err := Open(path)
+			if err != nil {
+				opened <- err
+				return
+			}
+			o.Close()
+		}
+	}()
+	const n = 200
+	for i := 0; i < n; i++ {
+		m := msg(uint32(i+1), "T"+time.Duration(i).String(), "S", "heron", time.Now())
+		m.MessageID = m.ThreadKey
+		if _, err := s.AddMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	if err := <-opened; err != nil {
+		t.Fatalf("concurrent open: %v", err)
+	}
+	if hits, err := s.Search("heron", 500); err != nil || len(hits) != n {
+		t.Errorf("%d of %d stored messages are searchable (err %v)", len(hits), n, err)
+	}
+}
