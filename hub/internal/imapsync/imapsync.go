@@ -275,15 +275,51 @@ func fetchBodies(c *imapclient.Client, uids []imap.UID) ([]*imapclient.FetchMess
 		switch {
 		case err == nil:
 			out = append(out, b)
-		case errors.As(err, &refusal):
-			// The server refused this one message's pieces: it is skipped like an unparsable message, and
-			// the rest of the batch goes on. A broken connection is not a refusal and still aborts.
+		case errors.As(err, &refusal) && !temporaryRefusal(refusal):
+			// The server permanently refused this one message's pieces: it is skipped like an unparsable
+			// message, and the rest of the batch goes on. A temporary refusal or a broken connection
+			// aborts the sync with the cursor behind the message, so it is tried again.
 			out = append(out, &imapclient.FetchMessageBuffer{UID: u})
 		default:
 			return nil, err
 		}
 	}
 	return out, nil
+}
+
+// envelopeHeader renders the envelope fields the parser reads as a header block.
+func envelopeHeader(e *imap.Envelope) []byte {
+	var b bytes.Buffer
+	line := func(k, v string) {
+		v = strings.NewReplacer("\r", " ", "\n", " ").Replace(v)
+		if v != "" {
+			fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+		}
+	}
+	line("Subject", e.Subject)
+	line("Message-Id", e.MessageID)
+	if !e.Date.IsZero() {
+		line("Date", e.Date.Format(time.RFC1123Z))
+	}
+	var from []string
+	for _, a := range e.From {
+		if addr := a.Addr(); addr != "" {
+			from = append(from, (&mail.Address{Name: a.Name, Address: addr}).String())
+		}
+	}
+	line("From", strings.Join(from, ", "))
+	line("In-Reply-To", strings.Join(e.InReplyTo, " "))
+	return b.Bytes()
+}
+
+// temporaryRefusal reports a refusal the server expects to clear by itself.
+func temporaryRefusal(e *imap.Error) bool {
+	switch e.Code {
+	case imap.ResponseCodeUnavailable, imap.ResponseCodeInUse, imap.ResponseCodeServerBug, imap.ResponseCodeLimit,
+		imap.ResponseCodeOverQuota, imap.ResponseCodeContactAdmin:
+		return true
+	}
+	return false
 }
 
 func sectionBytes(b *imapclient.FetchMessageBuffer) []byte {
@@ -317,15 +353,16 @@ func fetchHead(c *imapclient.Client, uid imap.UID) (*imapclient.FetchMessageBuff
 	}
 	fields := sectionBytes(hd[0])
 	if len(fields) == 0 {
-		// The client quotes the field names, and GreenMail answers a quoted list with an empty section. A
-		// section with no fields is never a valid answer for these always-present fields, so the whole
-		// header is read instead: unbounded on such a server, correct on all.
-		full, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Specifier: imap.PartSpecifierHeader, Peek: true}}}).Collect()
+		// The client quotes the field names, and GreenMail answers a quoted list with an empty section. These
+		// fields always exist, so an empty section means the server cannot honour the list. ENVELOPE is the
+		// bounded form every server has: it carries the same fields except References, so threading by
+		// In-Reply-To still works and the header size no longer matters.
+		env, err := c.Fetch(one, &imap.FetchOptions{UID: true, Envelope: true}).Collect()
 		if err != nil {
-			return nil, fmt.Errorf("uid %d: header: %w", uid, err)
+			return nil, fmt.Errorf("uid %d: envelope: %w", uid, err)
 		}
-		if len(full) > 0 {
-			fields = sectionBytes(full[0])
+		if len(env) > 0 && env[0].Envelope != nil {
+			fields = envelopeHeader(env[0].Envelope)
 		}
 	}
 	// The header reader needs the terminating blank line, which a field-list section may lack.

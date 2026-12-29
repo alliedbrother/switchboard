@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"github.com/switchboard-app/switchboard/hub/internal/store"
 	"github.com/switchboard-app/switchboard/hub/internal/testmail"
 )
@@ -516,5 +517,38 @@ func TestCancellationStillClosesAStuckConnection(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancelled sync did not return: the socket was not closed")
+	}
+}
+
+// Intent (review finding "imap-large-mail-compatibility"): when a server cannot honour a header-field list,
+// the envelope stands in for it and the stored message keeps its subject, sender, date and identity; and only a
+// refusal the server expects to clear is retried rather than skipped.
+func TestEnvelopeStandsInForAHeaderFieldList(t *testing.T) {
+	env := &imap.Envelope{
+		Date:      time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC),
+		Subject:   "Café photos, harbour",
+		From:      []imap.Address{{Name: "Renée Dubois, Jr", Mailbox: "renee", Host: "example.net"}},
+		MessageID: "<harbour@example.net>",
+		InReplyTo: []string{"<first@example.net>"},
+	}
+	raw := append(envelopeHeader(env), []byte("\r\nbody text\r\n")...)
+	m, refs, err := parse("a1", "INBOX", 1, 7, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Subject != "Café photos, harbour" || m.FromName != "Renée Dubois, Jr" || m.FromAddr != "renee@example.net" ||
+		m.MessageID != "harbour@example.net" || !m.SentAt.Equal(env.Date) || !reflect.DeepEqual(refs, []string{"first@example.net"}) {
+		t.Errorf("envelope header parsed as %+v refs %v", m, refs)
+	}
+}
+
+func TestOnlyTemporaryRefusalsAreRetried(t *testing.T) {
+	for code, want := range map[imap.ResponseCode]bool{
+		imap.ResponseCodeUnavailable: true, imap.ResponseCodeServerBug: true, imap.ResponseCodeLimit: true,
+		imap.ResponseCodeNonExistent: false, imap.ResponseCodeParse: false, "": false,
+	} {
+		if got := temporaryRefusal(&imap.Error{Type: imap.StatusResponseTypeNo, Code: code}); got != want {
+			t.Errorf("code %q: retried = %v, want %v", code, got, want)
+		}
 	}
 }
