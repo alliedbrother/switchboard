@@ -12,6 +12,8 @@ dc up -d --build >/dev/null 2>&1
 SMTP=$(hostport greenmail 3025); IMAP=$(hostport greenmail 3143); DOCKER_HUB="http://$(hostport hub 8443)"
 wait_for "GreenMail" nc -z "${SMTP%:*}" "${SMTP#*:}"
 python3 deploy/seed_mail.py "${SMTP%:*}" "${SMTP#*:}"
+python3 deploy/observe_mail.py "${IMAP%:*}" "${IMAP#*:}" > "$OUT/mailbox-before.txt"
+grep -q '^count 6$' "$OUT/mailbox-before.txt" || { echo "FAIL: the seeded mailbox does not hold 6 messages:" >&2; cat "$OUT/mailbox-before.txt" >&2; exit 1; }
 
 (cd hub && CGO_ENABLED=0 go build -o "$WORK/hub" ./cmd/switchboard-hub)
 NPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
@@ -45,16 +47,46 @@ def mask(o):
     return o
 print(json.dumps(mask(d),indent=1,sort_keys=True,ensure_ascii=False))'; }
 
-# quokka appears only in a message body; Saturday only in a subject.
+# quokka appears only in a message body; Saturday only in a subject. Each hit must be the one expected
+# conversation, with a snippet that marks the word, on both hubs.
+expect_hit() { # file word subject-fragment
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+path, word, subject = sys.argv[1:]
+hits = json.load(open(path))["results"]
+if len(hits) != 1: sys.exit("FAIL %s: want exactly one hit for %s, got %d" % (path, word, len(hits)))
+h = hits[0]
+if subject not in h["conversation"]["subject"]: sys.exit("FAIL %s: hit is %r, want a subject containing %r" % (path, h["conversation"]["subject"], subject))
+if "[" + word + "]" not in h["snippet"]: sys.exit("FAIL %s: snippet %r does not mark %s" % (path, h["snippet"], word))
+PY
+}
 for name in "conversations:/v1/conversations:4" "search-quokka:/v1/search?q=quokka:1" "search-saturday:/v1/search?q=Saturday:1"; do
   f=${name%%:*}; rest=${name#*:}; path=${rest%:*}; want=${rest##*:}
-  curl -fs -H "Authorization: Bearer $DT" "$DOCKER_HUB$path" | norm > "$OUT/docker-$f.json"
-  curl -fs -H "Authorization: Bearer $NT" "$NATIVE_HUB$path" | norm > "$OUT/native-$f.json"
+  curl -fs -H "Authorization: Bearer $DT" "$DOCKER_HUB$path" > "$OUT/docker-$f.raw.json"
+  curl -fs -H "Authorization: Bearer $NT" "$NATIVE_HUB$path" > "$OUT/native-$f.raw.json"
+  norm < "$OUT/docker-$f.raw.json" > "$OUT/docker-$f.json"
+  norm < "$OUT/native-$f.raw.json" > "$OUT/native-$f.json"
   got=$(grep -c '"subject"' "$OUT/native-$f.json" || true)
   [ "$got" = "$want" ] || { echo "FAIL $f: expected $want conversations, native returned $got" >&2; exit 1; }
   diff "$OUT/docker-$f.json" "$OUT/native-$f.json" || { echo "FAIL $f: Docker and native differ" >&2; exit 1; }
   echo "same: $f ($got conversations)"
 done
+for side in docker native; do
+  expect_hit "$OUT/$side-search-quokka.raw.json" quokka "Lease renewal"
+  expect_hit "$OUT/$side-search-saturday.raw.json" Saturday "meetup on Saturday"
+done
+echo "same: both words find their one expected conversation, with a marked snippet, on both hubs"
+
+# At the boundary: no token is refused, and a query of only punctuation is a bad request, on both hubs.
+for pair in "Docker:$DOCKER_HUB" "native:$NATIVE_HUB"; do
+  who=${pair%%:*}; base=${pair#*:}
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$base/v1/conversations")
+  [ "$code" = 401 ] || { echo "FAIL: $who hub answered $code to a request with no token, want 401" >&2; exit 1; }
+  tok=$DT; [ "$who" = native ] && tok=$NT
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "$base/v1/search?q=!!!")
+  [ "$code" = 400 ] || { echo "FAIL: $who hub answered $code to q=!!!, want 400" >&2; exit 1; }
+done
+echo "same: both hubs refuse a missing token (401) and a punctuation-only query (400)"
 
 # Ids are kept within each hub: every search hit must name a conversation the list returned, and the
 # thread behind it must open.
@@ -78,3 +110,10 @@ fi
 echo "$out" > "$OUT/docker-wrong-password.txt"
 grep -q "login rejected" "$OUT/docker-wrong-password.txt" || { echo "FAIL wrong password: output does not say the login was rejected:" >&2; cat "$OUT/docker-wrong-password.txt" >&2; exit 1; }
 echo "same: Docker hub reports a wrong mail password as a rejected login"
+
+# Both hubs only read: the GreenMail mailbox is exactly as it was before either of them synced.
+python3 deploy/observe_mail.py "${IMAP%:*}" "${IMAP#*:}" > "$OUT/mailbox-after.txt"
+diff "$OUT/mailbox-before.txt" "$OUT/mailbox-after.txt" || { echo "FAIL: the mailbox changed while the hubs read it" >&2; exit 1; }
+! grep -q 'Seen' "$OUT/mailbox-after.txt" || { echo "FAIL: a hub marked mail as read" >&2; exit 1; }
+echo "same: the mailbox is unchanged after both hubs read it (6 messages, none marked read)"
+
