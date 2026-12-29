@@ -289,13 +289,6 @@ func (s *Store) RemoveAccount(id string, tombstone bool) error {
 	return tx.Commit()
 }
 
-// MarkSeedRemoved records that the operator removed a config-declared account, so restarting the hub
-// does not bring it back; AddAccount clears the mark.
-func (s *Store) MarkSeedRemoved(id string) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO seed_removed(id) VALUES (?)`, id)
-	return err
-}
-
 func (s *Store) SeedRemoved(id string) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM seed_removed WHERE id=?`, id).Scan(&n)
