@@ -11,12 +11,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/skip2/go-qrcode"
 	"github.com/switchboard-app/switchboard/hub/internal/config"
 	"github.com/switchboard-app/switchboard/hub/internal/hubapp"
 	"github.com/switchboard-app/switchboard/hub/internal/mailsim"
@@ -66,8 +64,12 @@ func run() error {
 	}
 	hubURL := "http://" + ln.Addr().String()
 	qr := filepath.Join(dir, "pairing.png")
-	link := "switchboard://pair?hub=" + url.QueryEscape(hubURL) + "&code=" + code
-	if err := qrcode.WriteFile(link, qrcode.Medium, 512, qr); err != nil {
+	link := hubapp.PairingLink(hubURL, code)
+	q, err := hubapp.PairingQR(link)
+	if err != nil {
+		return err
+	}
+	if err := q.WriteFile(512, qr); err != nil {
 		return err
 	}
 	json.NewEncoder(os.Stdout).Encode(map[string]string{

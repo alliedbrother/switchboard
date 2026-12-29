@@ -18,15 +18,12 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/switchboard-app/switchboard/hub/internal/config"
 	"github.com/switchboard-app/switchboard/hub/internal/hubapp"
@@ -148,8 +145,8 @@ func pair(app *hubapp.App, qrPath string) error {
 	if hubURL == "" {
 		hubURL = "https://" + app.Cfg.Listen
 	}
-	link := "switchboard://pair?hub=" + url.QueryEscape(hubURL) + "&code=" + code
-	q, err := qrcode.New(link, qrcode.Medium)
+	link := hubapp.PairingLink(hubURL, code)
+	q, err := hubapp.PairingQR(link)
 	if err != nil {
 		return err
 	}
