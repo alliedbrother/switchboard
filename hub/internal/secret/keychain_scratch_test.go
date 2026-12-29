@@ -1,58 +1,101 @@
 package secret
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Intent (review finding "mac-hub-keychain-scenario"): the macOS store works against the real `security` tool
-// and OS storage. It runs only when SWITCHBOARD_SCRATCH_KEYCHAIN=1 and always against a scratch keychain file
-// created under a scratch HOME in the test's own folder; the login keychain and the real search list are never
-// named. Without the variable it is skipped, so automation never reaches a Keychain by accident.
+// and OS storage. It runs only when SWITCHBOARD_SCRATCH_KEYCHAIN=1 and only against a scratch keychain file in
+// the test's own folder. The guarantee comes from the runner below, not from HOME: it refuses, before any
+// process starts, a `security` call that does not name the scratch file, so a regression that drops the file
+// target fails the test instead of reaching the login keychain. Real denied access stays covered by the
+// stand-in tool tests; this check does not touch the normal search-list path.
 func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 	if os.Getenv("SWITCHBOARD_SCRATCH_KEYCHAIN") != "1" {
 		t.Skip("set SWITCHBOARD_SCRATCH_KEYCHAIN=1 on a Mac to run against a scratch keychain")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home) // the user search list lives under HOME, so the scratch tool sees its own
+	t.Setenv("HOME", home)
 	file := filepath.Join(home, "scratch.keychain-db")
-	run := func(args ...string) string {
-		out, err := exec.Command("/usr/bin/security", args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("security %s: %v\n%s", strings.Join(args[:1], " "), err, out)
-		}
-		return string(out)
-	}
-	run("create-keychain", "-p", "scratch-pass", file)
-	t.Cleanup(func() { exec.Command("/usr/bin/security", "delete-keychain", file).Run() })
-	run("unlock-keychain", "-p", "scratch-pass", file)
-	run("set-keychain-settings", file) // no auto-lock, so the test never waits on a prompt
 
-	open := func() *Keychain { k := NewKeychain("switchboard-hub.scratchtest"); k.File = file; return k }
+	pinned := func(stdin string, args []string) bool {
+		if len(args) > 0 && args[0] == "-i" {
+			return strings.Contains(stdin, `"`+file+`"`)
+		}
+		return len(args) > 0 && args[len(args)-1] == file
+	}
+	run := func(stdin string, args ...string) (string, int, error) {
+		if !pinned(stdin, args) {
+			t.Errorf("refused an unpinned security call: %v", args[:1])
+			return "", 1, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, securityTool, args...)
+		cmd.Stdin = strings.NewReader(stdin)
+		out, err := cmd.Output()
+		if ee, ok := err.(*exec.ExitError); ok {
+			return string(out), ee.ExitCode(), nil
+		}
+		return string(out), 0, err
+	}
+	setup := func(args ...string) {
+		if _, exit, err := run("", args...); err != nil || exit != 0 {
+			t.Fatalf("security %s: exit %d err %v", args[0], exit, err)
+		}
+	}
+	setup("create-keychain", "-p", "scratch-pass", file)
+	t.Cleanup(func() {
+		run("", "delete-keychain", file)
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Errorf("scratch keychain was not removed: %v", err)
+		}
+	})
+	setup("unlock-keychain", "-p", "scratch-pass", file)
+	setup("set-keychain-settings", file) // no auto-lock, so the test never waits on a prompt
+
+	open := func() *Keychain {
+		return &Keychain{Service: "switchboard-hub.scratchtest", Run: run, File: file}
+	}
+	get := func(name string) (string, bool) {
+		t.Helper()
+		v, ok, err := open().Get(name)
+		if err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		return v, ok
+	}
 	k := open()
-	if _, ok, err := k.Get("imap-a1"); ok || err != nil {
-		t.Fatalf("absent item: present=%v err=%v", ok, err)
+	if _, ok := get("imap-a1"); ok {
+		t.Fatal("item present before it was written")
 	}
 	if err := k.Set("imap-a1", "p@ss \"quoted\" ünï"); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok, err := open().Get("imap-a1"); !ok || err != nil || v != "p@ss \"quoted\" ünï" {
-		t.Fatalf("after reopen: %q present=%v err=%v", v, ok, err)
+	if v, ok := get("imap-a1"); !ok || v != "p@ss \"quoted\" ünï" {
+		t.Fatalf("after reopen: %q present=%v", v, ok)
 	}
 	if err := k.SetMany(map[string]string{"imap-a1": "changed", "imap-b2": "second"}); err != nil {
 		t.Fatal(err)
 	}
-	if v, _, _ := open().Get("imap-a1"); v != "changed" {
-		t.Errorf("batch did not update: %q", v)
+	for name, want := range map[string]string{"imap-a1": "changed", "imap-b2": "second"} {
+		if v, ok := get(name); !ok || v != want {
+			t.Errorf("batch entry %s = %q present=%v, want %q", name, v, ok, want)
+		}
 	}
-	if err := k.Delete("imap-a1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, _ := open().Get("imap-a1"); ok {
-		t.Error("deleted item still present")
+	for _, name := range []string{"imap-a1", "imap-b2"} {
+		if err := k.Delete(name); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := get(name); ok {
+			t.Errorf("deleted item %s still present", name)
+		}
 	}
 	if err := k.Delete("imap-a1"); err != nil {
 		t.Errorf("deleting an absent item: %v", err)
