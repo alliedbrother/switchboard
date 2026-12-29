@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/switchboard-app/switchboard/hub/internal/config"
@@ -76,6 +77,45 @@ func TestOpenRejectsUnusableCredentials(t *testing.T) {
 		if a, err := Open(c); err == nil {
 			a.Close()
 			t.Errorf("%s: hub started", name)
+		}
+	}
+}
+
+// Intent (review finding "hub-startup-bypasses-lifecycle"): simultaneous first opens of one data directory
+// all receive the one admin token that ends up persisted.
+func TestSimultaneousFirstOpensShareOneAdminToken(t *testing.T) {
+	c := cfg(t, nil)
+	const n = 6
+	tokens := make([]string, n)
+	errs := make([]error, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			a, err := Open(c)
+			if err == nil {
+				tokens[i] = a.AdminToken
+				a.Close()
+			}
+			errs[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	later, err := Open(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer later.Close()
+	for i := range tokens {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if tokens[i] != later.AdminToken {
+			t.Fatalf("open %d got a token that is not the persisted one", i)
 		}
 	}
 }

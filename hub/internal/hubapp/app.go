@@ -52,6 +52,14 @@ func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 		st.Close()
 		return nil, err
 	}
+	// The credential check and the admin token's get-or-create run under the lifecycle lock, so two first opens
+	// of one directory end with one persisted token.
+	unlock, err := h.Lock()
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	defer unlock()
 	if !lenient {
 		if err := h.CheckSecrets(); err != nil {
 			st.Close()
@@ -61,9 +69,10 @@ func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 	admin, ok, err := v.Get("admin-token")
 	if err == nil && !ok {
 		raw := make([]byte, 32)
-		rand.Read(raw)
-		admin = hex.EncodeToString(raw)
-		err = v.Set("admin-token", admin)
+		if _, err = rand.Read(raw); err == nil {
+			admin = hex.EncodeToString(raw)
+			err = v.Set("admin-token", admin)
+		}
 	}
 	if err != nil {
 		st.Close()

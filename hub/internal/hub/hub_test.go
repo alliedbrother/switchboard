@@ -365,3 +365,77 @@ func TestFailedCredentialDeletionIsRetried(t *testing.T) {
 		t.Error("a pending cleanup deleted the replacement's credential")
 	}
 }
+
+// Intent (review finding "seeded-account-lifecycle"): adding an account from the app never overwrites a
+// credential another configured mailbox names.
+func TestAddRefusesACredentialAnotherAccountNames(t *testing.T) {
+	h := newHub(t)
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	id := store.AccountID(mail.Addr, testmail.User)
+	h.Vault.Set("imap-"+id, "theirs")
+	if err := h.Store.AddAccount(store.Account{ID: "other", Name: "other", Kind: "imap", Addr: "other:143", Security: "none", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:imap-" + id}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password})
+	if err == nil {
+		t.Fatal("the add overwrote a credential another account uses")
+	}
+	if v, _, _ := h.Vault.Get("imap-" + id); v != "theirs" {
+		t.Errorf("the other account's credential is now %q", v)
+	}
+	if _, ok, _ := h.Store.Account(id); ok {
+		t.Error("the refused account was kept")
+	}
+}
+
+// Intent (review finding "account-removal-credential-cleanup"): a credential the hub created and failed to
+// delete is the hub's again when the same account is re-added, so removing it later deletes it; and an
+// operator's secret command written while the cleanup is pending is never deleted by the retry.
+func TestPendingCleanupIsResolvedBeforeACredentialNameIsReused(t *testing.T) {
+	h := newHub(t)
+	fv := &failingVault{Store: h.Vault}
+	h.Vault = fv
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	req := hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password}
+	a, err := h.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "imap-" + a.ID
+	fv.fail = true
+	if h.RemoveAccount(a.ID) == nil {
+		t.Fatal("failed deletion was reported as success")
+	}
+	fv.fail = false
+
+	if err := h.SetSecret(name, "operator-value"); err != nil {
+		t.Fatal(err)
+	}
+	h.RemoveAccount("no-such-account")
+	if v, ok, _ := h.Vault.Get(name); !ok || v != "operator-value" {
+		t.Fatalf("the retry deleted the operator's credential: %q present=%v", v, ok)
+	}
+	h.Vault.Delete(name)
+
+	fv.fail = true
+	b, err := h.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.RemoveAccount(b.ID) == nil {
+		t.Fatal("failed deletion was reported as success")
+	}
+	fv.fail = false
+	c, err := h.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RemoveAccount(c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := h.Vault.Get(name); ok {
+		t.Error("a hub-created credential was kept as if it were the operator's")
+	}
+}

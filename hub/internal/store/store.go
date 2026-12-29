@@ -240,6 +240,13 @@ func (s *Store) PendingCleanups() ([]string, error) {
 	return out, rows.Err()
 }
 
+// SecretSharedWith reports whether an account other than id names the vault entry.
+func (s *Store) SecretSharedWith(name, id string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE secret_name=? AND id != ?`, "vault:"+name, id).Scan(&n)
+	return n > 0, err
+}
+
 // CleanupDone forgets a pending cleanup once its credential is deleted.
 func (s *Store) CleanupDone(name string) error {
 	_, err := s.db.Exec(`DELETE FROM pending_cleanup WHERE name=?`, name)

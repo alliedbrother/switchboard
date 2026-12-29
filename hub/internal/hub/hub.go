@@ -188,12 +188,22 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	}
 	defer unlock()
 	id := store.AccountID(req.Addr, req.User)
+	secretName := "imap-" + id
+	// A hub-created entry left by a failed removal is deleted now, so whatever is in the vault after this
+	// point was put there by the operator and is handled as theirs.
+	if err := h.drainCleanups(); err != nil {
+		return store.Account{}, err
+	}
+	if shared, err := h.Store.SecretSharedWith(secretName, id); err != nil {
+		return store.Account{}, err
+	} else if shared {
+		return store.Account{}, ErrInvalid{"another account already uses the credential " + secretName}
+	}
 	a := store.Account{ID: id, Name: req.Name, Kind: "imap", Addr: req.Addr, Security: req.Security, User: req.User,
 		Folders: req.Folders, SecretName: "vault:imap-" + id}
 	if err := h.Store.AddAccount(a); err != nil {
 		return store.Account{}, err
 	}
-	secretName := "imap-" + id
 	// An entry that is already there is the operator's: the hub does not take it over, and a rejected login
 	// puts the operator's value back instead of deleting it.
 	prev, had, err := h.Vault.Get(secretName)
@@ -225,6 +235,24 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	}
 	got, _, err := h.Store.Account(id)
 	return got, err
+}
+
+// SetSecret stores a credential an operator provides. The write happens under the lifecycle lock, and any
+// cleanup still pending for the name is dropped first: the value is now the operator's, so a retry of an
+// earlier removal must not delete it.
+func (h *Hub) SetSecret(name, value string) error {
+	if h.Vault == nil {
+		return ErrInvalid{"secrets need the vault"}
+	}
+	unlock, err := h.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := h.Store.CleanupDone(name); err != nil {
+		return err
+	}
+	return h.Vault.Set(name, value)
 }
 
 // drainCleanups deletes the credentials of removed accounts that the hub created. A failure leaves the name
