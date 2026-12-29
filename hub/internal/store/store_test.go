@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -478,28 +479,57 @@ func TestVisibleThreadLookupIgnoresStagedRows(t *testing.T) {
 func TestSearchStaysWholeWhileAFolderIsRebuilt(t *testing.T) {
 	s := withAccounts(t, "acct1")
 	base := msg(1, "T", "Pelican plan", "pelican body", time.Now())
-	s.AddMessage(base)
-	done := make(chan struct{})
+	if _, err := s.AddMessage(base); err != nil {
+		t.Fatal(err)
+	}
+	var committed atomic.Int64
+	writerErr := make(chan error, 1)
+	writerDone := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(writerDone)
 		for v := uint32(2); v < 60; v++ {
-			s.BeginRebuild("acct1", "INBOX")
+			if err := s.BeginRebuild("acct1", "INBOX"); err != nil {
+				writerErr <- err
+				return
+			}
 			m := base
 			m.UIDValidity, m.Staged = v, true
-			s.AddMessage(m)
-			s.CommitRebuild("acct1", "INBOX", v, 1)
+			if _, err := s.AddMessage(m); err != nil {
+				writerErr <- err
+				return
+			}
+			if err := s.CommitRebuild("acct1", "INBOX", v, 1); err != nil {
+				writerErr <- err
+				return
+			}
+			committed.Add(1)
 		}
 	}()
+	// A search counts as interleaved when a rebuild finished between its start and its end, so the loop
+	// proves the writes really landed in the gaps of the reads.
+	interleaved := 0
 	for running := true; running; {
 		select {
-		case <-done:
+		case <-writerDone:
 			running = false
 		default:
 		}
+		before := committed.Load()
 		hits, err := s.Search("pelican", 10)
 		if err != nil || len(hits) != 1 {
 			t.Fatalf("search during rebuild: %d hits, err %v", len(hits), err)
 		}
+		if committed.Load() != before {
+			interleaved++
+		}
+	}
+	select {
+	case err := <-writerErr:
+		t.Fatalf("rebuild failed: %v", err)
+	default:
+	}
+	if interleaved == 0 {
+		t.Error("no rebuild finished during a search; the test did not exercise the gap")
 	}
 }
 
