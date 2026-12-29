@@ -2,7 +2,8 @@
 """Deliver the test fixture mails to the demo GreenMail server over SMTP."""
 import glob, smtplib, sys, time
 
-host, port = (sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"), 3025
+# usage: seed_mail.py [smtp-host] [smtp-port]
+host, port = (sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"), int(sys.argv[2] if len(sys.argv) > 2 else 3025)
 
 
 def send(raw):

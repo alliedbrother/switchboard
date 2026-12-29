@@ -1,15 +1,7 @@
 {
   "listen": "0.0.0.0:8443",
+  "public_url": "https://hub.your-tailnet.ts.net:8443",
   "data_dir": "/data",
-  "sync_interval": "60s",
-  "accounts": [
-    {
-      "name": "personal",
-      "addr": "imap.example.org:993",
-      "security": "tls",
-      "user": "you@example.org",
-      "password_ref": "file:/run/secrets/imap_password",
-      "folders": ["INBOX"]
-    }
-  ]
+  "master_key_file": "/run/secrets/switchboard_master_key",
+  "sync_interval": "60s"
 }

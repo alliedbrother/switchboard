@@ -169,8 +169,7 @@ func syncFolder(ctx context.Context, c *imapclient.Client, a Account, folder str
 		for _, u := range batch {
 			bs.AddNum(u)
 		}
-		section := &imap.FetchItemBodySection{Peek: true, Partial: &imap.SectionPartial{Offset: 0, Size: maxRaw}}
-		bufs, err := c.Fetch(bs, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{section}}).Collect()
+		bufs, err := fetchBodies(c, batch)
 		if err != nil {
 			return fail(err)
 		}
@@ -196,6 +195,47 @@ func syncFolder(ctx context.Context, c *imapclient.Client, a Account, folder str
 		}
 	}
 	return added, finish(maxUID)
+}
+
+// fetchBodies reads a batch without setting \Seen. Sizes come first so that only a message larger than
+// maxRaw is requested as a partial body; a whole-message fetch is used otherwise because some servers
+// (GreenMail) answer a partial fetch in a form the client cannot parse.
+func fetchBodies(c *imapclient.Client, uids []imap.UID) ([]*imapclient.FetchMessageBuffer, error) {
+	var all imap.UIDSet
+	for _, u := range uids {
+		all.AddNum(u)
+	}
+	sizes, err := c.Fetch(all, &imap.FetchOptions{UID: true, RFC822Size: true}).Collect()
+	if err != nil {
+		return nil, err
+	}
+	var small, large imap.UIDSet
+	nl := 0
+	for _, s := range sizes {
+		if s.RFC822Size > maxRaw {
+			large.AddNum(s.UID)
+			nl++
+		} else {
+			small.AddNum(s.UID)
+		}
+	}
+	var out []*imapclient.FetchMessageBuffer
+	if len(sizes) > nl {
+		got, err := c.Fetch(small, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Peek: true}}}).Collect()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+	if nl > 0 {
+		part := &imap.FetchItemBodySection{Peek: true, Partial: &imap.SectionPartial{Offset: 0, Size: maxRaw}}
+		got, err := c.Fetch(large, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{part}}).Collect()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+	return out, nil
 }
 
 // file stores the message under its thread and merges provisional threads of

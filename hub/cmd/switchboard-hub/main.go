@@ -5,6 +5,7 @@
 //	switchboard-hub serve  -config hub.json
 //	switchboard-hub pair   -config hub.json [-qr pair.png]   print a one-time pairing link and QR code
 //	switchboard-hub secret -config hub.json NAME      store a secret (read from stdin) in the vault
+//	switchboard-hub sync   -config hub.json           read mail once; exits non-zero if any account fails
 //	switchboard-hub devices|revoke ID -config hub.json
 //	switchboard-hub export|import FILE -config hub.json   passphrase from SWITCHBOARD_EXPORT_PASSPHRASE
 package main
@@ -34,7 +35,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: switchboard-hub keygen|serve|pair|secret|devices|revoke|export|import ...")
+		fmt.Fprintln(os.Stderr, "usage: switchboard-hub keygen|serve|pair|sync|secret|devices|revoke|export|import ...")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1], os.Args[2:]); err != nil {
@@ -78,6 +79,8 @@ func run(cmd string, args []string) error {
 		return serve(app)
 	case "pair":
 		return pair(app, *qr)
+	case "sync":
+		return app.Hub.SyncAll(context.Background())
 	case "secret":
 		if len(pos) != 1 {
 			return fmt.Errorf("secret needs NAME; the value is read from stdin")

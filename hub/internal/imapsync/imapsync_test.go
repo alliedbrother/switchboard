@@ -229,3 +229,26 @@ func TestWrongPasswordIsAuthErrorAndStoresNothing(t *testing.T) {
 		t.Errorf("stored %d conversations after failed login", len(convs))
 	}
 }
+
+// Intent (finding "imap-batch-memory"): a message larger than the raw limit is still indexed, from its first
+// megabyte only, and does not stop the batch around it.
+func TestOversizedMessageIsIndexedFromItsHead(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	body := "pelican " + strings.Repeat("filler words go here. ", 80000) + " lighthouse"
+	raw := "From: Big <big@example.net>\r\nTo: u@example.org\r\nSubject: Large attachment text\r\nMessage-ID: <big@example.net>\r\nDate: Mon, 14 Dec 2026 09:00:00 +0000\r\n\r\n" + body + "\r\n"
+	if len(raw) <= maxRaw {
+		t.Fatalf("test message is %d bytes, not above the %d limit", len(raw), maxRaw)
+	}
+	srv.Append([]byte(raw))
+	srv.AppendFixtures()
+	if n := sync(t, acct, st); n != 7 {
+		t.Fatalf("added %d messages, want 7", n)
+	}
+	hits, err := st.Search("pelican", 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("search for a word in the head: %d hits, err %v", len(hits), err)
+	}
+	if hits, _ := st.Search("lighthouse", 10); len(hits) != 0 {
+		t.Errorf("a word past the stored head was found; the body was not bounded")
+	}
+}

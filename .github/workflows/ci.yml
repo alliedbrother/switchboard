@@ -7,10 +7,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version-file: hub/go.mod }
-      - run: cd hub && gofmt -l . | (! grep .) && go vet ./... && go test ./...
+      - run: cd hub && gofmt -l . | (! grep .) && go vet ./... && go test -count=1 ./...
+      # The generated Swift and Kotlin clients must match api/openapi.yaml exactly.
+      - run: cd hub && go run ./cmd/genclient && git diff --exit-code -- ../apps/Sources/SwitchboardKit/Generated ../clients
       - run: docker build -t switchboard-hub hub
+      # Native and Docker hubs must serve the same inbox, and Docker must reject a wrong mail password.
+      - run: deploy/compare.sh "$RUNNER_TEMP/compare"
   apps:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cd apps && swift build && swift test
+      - uses: actions/setup-go@v5
+        with: { go-version-file: hub/go.mod }
+      # apps/test.sh builds the testhub, so the Mac screen journey (pair by QR, add a mailbox, search, revoke)
+      # runs against a real hub; the journey fails, never skips, without it.
+      - run: cd apps && ./test.sh

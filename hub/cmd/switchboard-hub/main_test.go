@@ -11,6 +11,7 @@ import (
 
 	"github.com/switchboard-app/switchboard/hub/internal/config"
 	"github.com/switchboard-app/switchboard/hub/internal/hubapp"
+	"github.com/switchboard-app/switchboard/hub/internal/testmail"
 )
 
 // Intent: an operator can create the vault key, pair a device with a QR code, remove a lost
@@ -82,5 +83,30 @@ func TestExportThenImportOnANewHub(t *testing.T) {
 	t.Setenv("SWITCHBOARD_EXPORT_PASSPHRASE", "wrong passphrase")
 	if err := run("import", []string{file, "-config", cfgB}); err == nil || !strings.Contains(err.Error(), "wrong passphrase") {
 		t.Errorf("wrong passphrase: %v", err)
+	}
+}
+
+// Intent (finding "unusable-account-state"): a rejected mail login is reported by the command line as a
+// failure naming the rejection, not as an empty mailbox; a correct login reads the mail.
+func TestSyncReportsARejectedLoginAndReadsMailWithAGoodOne(t *testing.T) {
+	srv := testmail.Start(t)
+	srv.AppendFixtures()
+	for _, tc := range []struct{ password, wantErr string }{{"wrong-password", "login rejected"}, {testmail.Password, ""}} {
+		cfgPath, _ := setup(t)
+		t.Setenv("TEST_IMAP_PASSWORD", tc.password)
+		var c map[string]any
+		b, _ := os.ReadFile(cfgPath)
+		json.Unmarshal(b, &c)
+		c["allow_plaintext_secrets"] = true
+		c["accounts"] = []map[string]any{{"name": "personal", "addr": srv.Addr, "security": "none", "user": testmail.User, "password_ref": "env:TEST_IMAP_PASSWORD"}}
+		b, _ = json.Marshal(c)
+		os.WriteFile(cfgPath, b, 0o600)
+		err := run("sync", []string{"-config", cfgPath})
+		switch {
+		case tc.wantErr == "" && err != nil:
+			t.Errorf("good password: %v", err)
+		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+			t.Errorf("wrong password: err = %v, want it to contain %q", err, tc.wantErr)
+		}
 	}
 }
