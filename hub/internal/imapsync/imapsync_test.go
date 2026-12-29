@@ -230,11 +230,12 @@ func TestWrongPasswordIsAuthErrorAndStoresNothing(t *testing.T) {
 	}
 }
 
-// Intent (finding "imap-batch-memory"): a message larger than the raw limit is still indexed, from its first
-// megabyte only, and does not stop the batch around it.
+// Intent (finding "imap-batch-memory"): a message larger than the raw limit is still indexed, from its first 256 KiB
+// only, and does not stop the batch around it.
 func TestOversizedMessageIsIndexedFromItsHead(t *testing.T) {
 	srv, st, acct, _ := setup(t)
-	body := "pelican " + strings.Repeat("filler words go here. ", 80000) + " lighthouse"
+	filler := strings.Repeat("filler words go here. ", 20000) // about 440 KB, past the stored-body limit
+	body := "pelican " + filler + " lighthouse " + filler + filler + filler
 	raw := "From: Big <big@example.net>\r\nTo: u@example.org\r\nSubject: Large attachment text\r\nMessage-ID: <big@example.net>\r\nDate: Mon, 14 Dec 2026 09:00:00 +0000\r\n\r\n" + body + "\r\n"
 	if len(raw) <= maxRaw {
 		t.Fatalf("test message is %d bytes, not above the %d limit", len(raw), maxRaw)
