@@ -315,7 +315,13 @@ func fetchHead(c *imapclient.Client, uid imap.UID) (*imapclient.FetchMessageBuff
 	if len(hd) == 0 {
 		return &imapclient.FetchMessageBuffer{UID: uid}, nil
 	}
-	header, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(sectionBytes(hd[0]))))
+	fields := sectionBytes(hd[0])
+	// A header-field section ends with a blank line on most servers, but GreenMail omits it; the reader
+	// needs it, so it is added when missing.
+	if !bytes.HasSuffix(fields, []byte("\r\n\r\n")) {
+		fields = append(append([]byte(nil), fields...), "\r\n"...)
+	}
+	header, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(fields)))
 	if err != nil {
 		return &imapclient.FetchMessageBuffer{UID: uid}, nil // unreadable headers: skipped as malformed
 	}
