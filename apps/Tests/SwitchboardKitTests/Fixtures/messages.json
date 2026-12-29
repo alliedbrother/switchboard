@@ -1,0 +1,28 @@
+{
+    "messages": [
+        {
+            "id": 1,
+            "from": "Priya Raman",
+            "from_addr": "priya@example.net",
+            "sent_at": "2026-12-14T14:12:00Z",
+            "subject": "Lease renewal for Maple Street",
+            "body": "Hi Sai,\r\n\r\nThe landlord sent the renewal paperwork. The new rent is $2,140 and the term runs\r\nthrough November. Can you sign the addendum by Friday?\r\n\r\nPriya"
+        },
+        {
+            "id": 2,
+            "from": "Sai Akhil",
+            "from_addr": "sai@example.org",
+            "sent_at": "2026-12-14T16:40:00Z",
+            "subject": "Re: Lease renewal for Maple Street",
+            "body": "Signed and scanned. The parking clause looks different from last year."
+        },
+        {
+            "id": 3,
+            "from": "Priya Raman",
+            "from_addr": "priya@example.net",
+            "sent_at": "2026-12-15T13:05:00Z",
+            "subject": "Re: Lease renewal for Maple Street",
+            "body": "Good catch on the parking clause, I asked the landlord about the garage fee."
+        }
+    ]
+}

@@ -1,0 +1,19 @@
+{
+    "results": [
+        {
+            "conversation": {
+                "id": "93f33f08374808440ef08747",
+                "account": "personal",
+                "subject": "Caf\u00e9 meetup on Saturday",
+                "participants": [
+                    "Ren\u00e9e Dubois"
+                ],
+                "last_from": "Ren\u00e9e Dubois",
+                "last_at": "2026-12-12T17:30:00Z",
+                "message_count": 1,
+                "snippet": "See you at the caf\u00e9 at noon. Bring the quokka sketches!"
+            },
+            "snippet": "See you at the caf\u00e9 at noon. Bring the [quokka] sketches!"
+        }
+    ]
+}
