@@ -1,5 +1,6 @@
 import CoreImage
 import Foundation
+import Security
 import Testing
 @testable import SwitchboardKit
 
@@ -177,5 +178,15 @@ extension StubbedNetwork {
         let blank = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 200, height: 200))
         let png = CIContext().pngRepresentation(of: blank, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())!
         #expect(PairingLink(qrImage: png) == nil)
+    }
+}
+
+// Intent (finding "mac-forget-failure"): the Keychain store reports a deletion it could not do, and treats an
+// absent pairing and a deleted one as success. The delete function is injected, so no real Keychain is used.
+@Suite struct KeychainClearTests {
+    @Test func absentAndDeletedAreSuccessAndAFailureThrows() throws {
+        try KeychainStore(delete: { _ in errSecItemNotFound }).clear()
+        try KeychainStore(delete: { _ in errSecSuccess }).clear()
+        #expect(throws: HubError.self) { try KeychainStore(delete: { _ in errSecAuthFailed }).clear() }
     }
 }

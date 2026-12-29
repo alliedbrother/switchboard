@@ -37,7 +37,8 @@ public struct PairingLink: Equatable, Sendable {
 public protocol CredentialStore: Sendable {
     func load() -> (hub: URL, token: String)?
     func save(hub: URL, token: String) throws
-    func clear()
+    /// Removes the pairing. An absent pairing is not a failure; a store that cannot delete throws.
+    func clear() throws
 }
 
 /// Keeps credentials only for the life of the process.
@@ -47,5 +48,5 @@ public final class MemoryCredentialStore: CredentialStore, @unchecked Sendable {
     public init() {}
     public func load() -> (hub: URL, token: String)? { lock.withLock { saved } }
     public func save(hub: URL, token: String) throws { lock.withLock { saved = (hub, token) } }
-    public func clear() { lock.withLock { saved = nil } }
+    public func clear() throws { lock.withLock { saved = nil } }
 }

@@ -50,23 +50,23 @@ public struct PairingView: View {
     }
 }
 
-enum Sidebar: Hashable { case all, account(String), manage }
-
 public struct MainView: View {
     let session: Session
-    @Bindable var inbox: InboxModel
-    let accounts: AccountsModel
-    @State private var sidebar: Sidebar? = .all
-    @State private var selection: String?
+    @Bindable var screen: MainScreen
+    var inbox: InboxModel { screen.inbox }
+    var accounts: AccountsModel { screen.accounts }
 
     public init(session: Session, inbox: InboxModel, accounts: AccountsModel, selection: String? = nil) {
-        self.session = session; self.inbox = inbox; self.accounts = accounts
-        _selection = State(initialValue: selection)
+        self.session = session
+        screen = MainScreen(inbox: inbox, accounts: accounts, selection: selection)
     }
 
+    public init(session: Session, screen: MainScreen) { self.session = session; self.screen = screen }
+
     public var body: some View {
+        @Bindable var inbox = screen.inbox
         Group {
-            if sidebar == .manage {
+            if screen.showsAccounts {
                 NavigationSplitView { sidebarList } detail: { AccountsView(model: accounts, onChanged: { Task { await inbox.refresh() } }) }
             } else {
                 NavigationSplitView { sidebarList } content: { conversationList } detail: { detail }
@@ -79,12 +79,12 @@ public struct MainView: View {
         }
         .task { await accounts.refresh(); await inbox.refresh() }
         .onChange(of: inbox.unauthorized) { _, gone in
-            if gone { session.forget(notice: "The hub no longer accepts this Mac. Pair again to continue.") }
+            if gone { session.forget(notice: "The hub no longer accepts this Mac. Pair again to continue.", hubRefused: true) }
         }
     }
 
     var sidebarList: some View {
-        List(selection: $sidebar) {
+        List(selection: $screen.sidebar) {
             Section("Mail") {
                 Label("All mail", systemImage: "tray.full").tag(Sidebar.all)
                 ForEach(accounts.accounts.value) { a in
@@ -94,14 +94,8 @@ public struct MainView: View {
             Section { Label("Accounts…", systemImage: "gearshape").tag(Sidebar.manage) }
         }
         .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-        .onChange(of: sidebar) { _, new in
-            switch new {
-            case .account(let id): inbox.accountFilter = id
-            case .all: inbox.accountFilter = nil
-            default: return
-            }
-            selection = nil
-            Task { await inbox.refresh() }
+        .onChange(of: screen.sidebar) { _, new in
+            if let new { Task { await screen.choose(new) } }
         }
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 4) {
@@ -115,11 +109,11 @@ public struct MainView: View {
     }
 
     var conversationList: some View {
-        List(selection: $selection) {
+        List(selection: $screen.selection) {
             if inbox.isSearching {
-                ForEach(inbox.search.value) { r in ConversationRow(c: r.conversation, snippet: r.snippet).tag(r.conversation.id) }
+                ForEach(inbox.shownSearch.value) { r in ConversationRow(c: r.conversation, snippet: r.snippet).tag(r.conversation.id) }
             } else {
-                ForEach(inbox.list.value) { c in ConversationRow(c: c, snippet: c.snippet).tag(c.id) }
+                ForEach(inbox.shownList.value) { c in ConversationRow(c: c, snippet: c.snippet).tag(c.id) }
             }
         }
         .overlay { listOverlay }
@@ -136,19 +130,30 @@ public struct MainView: View {
     }
 
     @ViewBuilder var listOverlay: some View {
-        let state: Slot<Int>.State = inbox.isSearching ? inbox.search.state.erased : inbox.list.state.erased
-        if case .failed(let m) = state {
-            ContentUnavailableView("Inbox unavailable", systemImage: "wifi.exclamationmark", description: Text(m))
-        } else if inbox.isSearching && inbox.search.value.isEmpty && state == .idle {
-            ContentUnavailableView.search(text: inbox.query)
-        } else if !inbox.isSearching && inbox.list.value.isEmpty && state == .idle {
-            ContentUnavailableView("No conversations yet", systemImage: "tray", description: Text("Add a mailbox under Accounts, or press Sync."))
+        if inbox.isSearching {
+            let r = inbox.shownSearch
+            if case .failed(let m) = r.state {
+                ContentUnavailableView("Search unavailable", systemImage: "wifi.exclamationmark", description: Text(m))
+            } else if r.isPending {
+                ProgressView().accessibilityLabel("Searching")
+            } else if r.value.isEmpty {
+                ContentUnavailableView.search(text: inbox.query)
+            }
+        } else {
+            let r = inbox.shownList
+            if case .failed(let m) = r.state {
+                ContentUnavailableView("Inbox unavailable", systemImage: "wifi.exclamationmark", description: Text(m))
+            } else if r.isPending {
+                ProgressView().accessibilityLabel("Loading conversations")
+            } else if r.value.isEmpty {
+                ContentUnavailableView("No conversations yet", systemImage: "tray", description: Text("Add a mailbox under Accounts, or press Sync."))
+            }
         }
     }
 
     @ViewBuilder var detail: some View {
-        if let id = selection {
-            ThreadView(slot: inbox.thread).task(id: id) { await inbox.open(id) }
+        if let id = screen.selection {
+            ThreadView(thread: inbox.shownThread(id)).task(id: id) { await inbox.open(id) }
         } else {
             ContentUnavailableView("Select a conversation", systemImage: "envelope")
         }
@@ -178,17 +183,19 @@ public struct ConversationRow: View {
 }
 
 public struct ThreadView: View {
-    let slot: Slot<[Message]>
-    public init(slot: Slot<[Message]>) { self.slot = slot }
+    let thread: Shown<[Message]>
+    public init(thread: Shown<[Message]>) { self.thread = thread }
 
     public var body: some View {
         Group {
-            if case .failed(let m) = slot.state {
+            if case .failed(let m) = thread.state {
                 ContentUnavailableView("Conversation unavailable", systemImage: "exclamationmark.triangle", description: Text(m))
+            } else if thread.isPending {
+                ProgressView().accessibilityLabel("Loading conversation")
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        ForEach(slot.value) { m in
+                        ForEach(thread.value) { m in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(m.from.isEmpty ? m.fromAddr : m.from).font(.headline)
@@ -204,20 +211,18 @@ public struct ThreadView: View {
                 }
             }
         }
-        .navigationTitle(slot.value.first?.subject ?? "")
+        .navigationTitle(thread.value.first?.subject ?? "")
     }
 }
 
 public struct AccountsView: View {
     @Bindable var model: AccountsModel
+    @Bindable var form: AddMailboxForm
     let onChanged: () -> Void
-    @State private var name = ""
-    @State private var server = ""
-    @State private var security = "tls"
-    @State private var user = ""
-    @State private var password = ""
 
-    public init(model: AccountsModel, onChanged: @escaping () -> Void) { self.model = model; self.onChanged = onChanged }
+    public init(model: AccountsModel, form: AddMailboxForm = AddMailboxForm(), onChanged: @escaping () -> Void) {
+        self.model = model; self.form = form; self.onChanged = onChanged
+    }
 
     public var body: some View {
         Form {
@@ -238,32 +243,21 @@ public struct AccountsView: View {
                 if case .failed(let m) = model.accounts.state { Text(m).foregroundStyle(.red) }
             }
             Section("Add a mailbox") {
-                TextField("Name", text: $name, prompt: Text("Personal"))
-                TextField("IMAP server", text: $server, prompt: Text("imap.example.org:993"))
-                Picker("Security", selection: $security) {
+                TextField("Name", text: $form.name, prompt: Text("Personal"))
+                TextField("IMAP server", text: $form.server, prompt: Text("imap.example.org:993"))
+                Picker("Security", selection: $form.security) {
                     Text("TLS").tag("tls"); Text("STARTTLS").tag("starttls"); Text("None (local only)").tag("none")
                 }
-                TextField("User name", text: $user)
-                SecureField("Password", text: $password)
-                if case .failed(let m) = model.adding.state { Text(m).foregroundStyle(.red) }
+                TextField("User name", text: $form.user)
+                SecureField("Password", text: $form.password)
+                if let m = form.rejection(model) { Text(m).foregroundStyle(.red) }
                 Button("Add and read mail") {
-                    Task {
-                        if await model.add(name: name, server: server, security: security, user: user, password: password) {
-                            password = ""; name = ""; server = ""; user = ""
-                            onChanged()
-                        }
-                    }
+                    Task { if await form.submit(to: model) { onChanged() } }
                 }
-                .disabled(name.isEmpty || server.isEmpty || user.isEmpty || password.isEmpty || model.adding.state == .loading)
+                .disabled(!form.canSubmit(model))
             }
         }
         .formStyle(.grouped)
         .navigationTitle("Accounts")
-    }
-}
-
-extension Slot.State {
-    var erased: Slot<Int>.State {
-        switch self { case .idle: .idle; case .loading: .loading; case .failed(let m): .failed(m) }
     }
 }

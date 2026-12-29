@@ -4,15 +4,18 @@ import Testing
 
 // Intent: the inbox never shows a superseded result or error, and each failure shows only where it happened.
 
-/// Lets a test hold a request until it chooses to release it, so ordering is exact and no test sleeps.
+/// Lets a test hold chosen requests until it releases them, so ordering is exact and no test sleeps.
+/// A request nobody held passes straight through, so a regression that makes an unexpected request fails
+/// its assertion instead of waiting on a gate nobody opens.
 actor Gate {
-    private var open: Set<String> = []
+    private var held: Set<String> = []
     private var waiting: [String: CheckedContinuation<Void, Never>] = [:]
+    func hold(_ keys: String...) { held.formUnion(keys) }
     func wait(_ key: String) async {
-        if open.contains(key) { return }
+        guard held.contains(key) else { return }
         await withCheckedContinuation { waiting[key] = $0 }
     }
-    func release(_ key: String) { open.insert(key); waiting.removeValue(forKey: key)?.resume() }
+    func release(_ key: String) { held.remove(key); waiting.removeValue(forKey: key)?.resume() }
     func isWaiting(_ key: String) -> Bool { waiting[key] != nil }
 }
 
@@ -96,6 +99,7 @@ func decode<T: Decodable>(_ type: T.Type, _ name: String) throws -> T { try HubC
         let s = FakeService(found: { q in q == "ga" ? [SearchResult(conversation: cs[0], snippet: "old")] : [SearchResult(conversation: cs[1], snippet: "new")] })
         let m = InboxModel(service: s)
         m.query = "ga"
+        await s.gate.hold("search:ga")
         let slow = Task { await m.runSearch() }
         while !(await s.gate.isWaiting("search:ga")) { await Task.yield() }
         m.query = "garage"
@@ -115,6 +119,7 @@ func decode<T: Decodable>(_ type: T.Type, _ name: String) throws -> T { try HubC
         })
         let m = InboxModel(service: s)
         m.query = "ga"
+        await s.gate.hold("search:ga")
         let slow = Task { await m.runSearch() }
         while !(await s.gate.isWaiting("search:ga")) { await Task.yield() }
         m.query = "garage"
@@ -131,6 +136,7 @@ func decode<T: Decodable>(_ type: T.Type, _ name: String) throws -> T { try HubC
         let s = FakeService(found: { _ in [SearchResult(conversation: cs[0], snippet: "late")] })
         let m = InboxModel(service: s)
         m.query = "ga"
+        await s.gate.hold("search:ga")
         let slow = Task { await m.runSearch() }
         while !(await s.gate.isWaiting("search:ga")) { await Task.yield() }
         m.query = ""
@@ -144,6 +150,7 @@ func decode<T: Decodable>(_ type: T.Type, _ name: String) throws -> T { try HubC
         let ms = try decode(MessageList.self, "messages").messages
         let s = FakeService(msgs: { id in id == "A" ? [ms[0]] : Array(ms.dropFirst()) })
         let m = InboxModel(service: s)
+        await s.gate.hold("open:A")
         let first = Task { await m.open("A") }
         while !(await s.gate.isWaiting("open:A")) { await Task.yield() }
         await s.gate.release("open:B")
@@ -152,6 +159,59 @@ func decode<T: Decodable>(_ type: T.Type, _ name: String) throws -> T { try HubC
         await first.value
         #expect(m.openConversation == "B")
         #expect(m.thread.value.count == 2)
+    }
+
+    // Intent (finding "mac-view-results-keyed-by-selection"): between choosing something new and its answer,
+    // the screen shows nothing from the previous query, mailbox or conversation, and no earlier error.
+    @Test func theQueryTypedNowNeverShowsThePreviousQuerysResults() async throws {
+        let cs = try sample()
+        let s = FakeService(found: { q in q == "ga" ? [SearchResult(conversation: cs[0], snippet: "old")] : [SearchResult(conversation: cs[1], snippet: "new")] })
+        let m = InboxModel(service: s)
+        m.query = "ga"
+        await m.runSearch()
+        #expect(m.shownSearch.value.map(\.snippet) == ["old"])
+        m.query = "gar" // typed, but its request has not started: the debounce
+        #expect(m.shownSearch.value.isEmpty)
+        #expect(m.shownSearch.isPending)
+        await s.gate.hold("search:gar")
+        let inFlight = Task { await m.runSearch() }
+        while !(await s.gate.isWaiting("search:gar")) { await Task.yield() }
+        #expect(m.shownSearch.value.isEmpty && m.shownSearch.isPending, "while loading")
+        await s.gate.release("search:gar")
+        await inFlight.value
+        #expect(m.shownSearch.value.map(\.snippet) == ["new"])
+        #expect(!m.shownSearch.isPending)
+    }
+
+    @Test func aSearchErrorBelongsOnlyToItsOwnQuery() async throws {
+        let s = FakeService(found: { q in if q == "ga" { throw HubError.unreachable("offline") }; return [] })
+        let m = InboxModel(service: s)
+        m.query = "ga"
+        await m.runSearch()
+        #expect(m.shownSearch.state == .failed("The hub cannot be reached: offline"))
+        m.query = "gar"
+        #expect(m.shownSearch.state == .loading, "the old query's error must not show for the new one")
+    }
+
+    @Test func theMailboxChosenNowNeverShowsThePreviousMailboxsConversations() async throws {
+        let all = try sample()
+        let s = FakeService(convs: { acct in acct == "a1" ? [all[0]] : all })
+        let m = InboxModel(service: s)
+        await m.refresh()
+        #expect(m.shownList.value.count == 4)
+        m.accountFilter = "a1"
+        #expect(m.shownList.value.isEmpty && m.shownList.isPending)
+        await m.refresh()
+        #expect(m.shownList.value.count == 1)
+    }
+
+    @Test func theConversationSelectedNowNeverShowsThePreviousThread() async throws {
+        let ms = try decode(MessageList.self, "messages").messages
+        let s = FakeService(msgs: { id in id == "A" ? [ms[0]] : Array(ms.dropFirst()) })
+        let m = InboxModel(service: s)
+        await m.open("A")
+        #expect(m.shownThread("A").value.count == 1)
+        #expect(m.shownThread("B").value.isEmpty && m.shownThread("B").isPending)
     }
 
     @Test func aFailedThreadDoesNotBlankTheConversationList() async throws {

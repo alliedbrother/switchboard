@@ -22,7 +22,26 @@ public struct Slot<Value: Equatable>: Equatable {
     public var value: Value
     public var state: State = .idle
     var generation = 0
-    init(_ v: Value) { value = v }
+    /// What the value or error answers: the mailbox, query or conversation of the request that produced it.
+    var key = ""
+    private let empty: Value
+    init(_ v: Value) { value = v; empty = v }
+    /// A request for another selection starts from nothing, so the old selection's value cannot show.
+    mutating func begin(key newKey: String) {
+        if key != newKey { value = empty }
+        generation += 1
+        key = newKey
+        state = .loading
+    }
+}
+
+/// What a screen may show for the selection it is on now.
+public struct Shown<Value: Collection & Equatable>: Equatable {
+    public let value: Value
+    public let state: Slot<Value>.State
+    let otherSelection: Bool
+    /// True until the current selection has something to show: nothing from an earlier selection ever does.
+    public var isPending: Bool { otherSelection || (state == .loading && value.isEmpty) }
 }
 
 @MainActor @Observable
@@ -36,6 +55,20 @@ public final class InboxModel {
     public var accountFilter: String?
     public var query = ""
 
+    var listKey: String { accountFilter.map { "account:\($0)" } ?? "all" }
+
+    /// The list for the mailbox chosen now. Until its answer arrives this is loading and empty, never the
+    /// previous mailbox's conversations or error.
+    public var shownList: Shown<[Conversation]> { shown(list, key: listKey, empty: []) }
+    /// The results for the query typed now, with the same rule.
+    public var shownSearch: Shown<[SearchResult]> { shown(search, key: query, empty: []) }
+    /// The thread of `id`, with the same rule.
+    public func shownThread(_ id: String) -> Shown<[Message]> { shown(thread, key: id, empty: []) }
+
+    private func shown<V: Collection>(_ slot: Slot<V>, key: String, empty: V) -> Shown<V> {
+        slot.key == key ? Shown(value: slot.value, state: slot.state, otherSelection: false) : Shown(value: empty, state: .loading, otherSelection: true)
+    }
+
     public var isSearching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     private let service: InboxService
@@ -44,11 +77,10 @@ public final class InboxModel {
     private func describe(_ error: Error) -> String { (error as? LocalizedError)?.errorDescription ?? "\(error)" }
 
     /// Runs `work` in the slot at `kp`; returns the value only if no newer request started meanwhile.
-    private func run<V: Equatable, T>(_ kp: ReferenceWritableKeyPath<InboxModel, Slot<V>>, _ work: () async throws -> T,
+    private func run<V: Equatable, T>(_ kp: ReferenceWritableKeyPath<InboxModel, Slot<V>>, key: String, _ work: () async throws -> T,
                                       apply: (T) -> Void) async {
-        self[keyPath: kp].generation += 1
+        self[keyPath: kp].begin(key: key)
         let mine = self[keyPath: kp].generation
-        self[keyPath: kp].state = .loading
         do {
             let result = try await work()
             guard self[keyPath: kp].generation == mine else { return }
@@ -63,21 +95,21 @@ public final class InboxModel {
 
     public func refresh() async {
         let filter = accountFilter
-        await run(\.list, { [service] in try await service.conversations(account: filter, limit: 100, offset: 0) }) { [self] in
+        await run(\.list, key: listKey, { [service] in try await service.conversations(account: filter, limit: 100, offset: 0) }) { [self] in
             // A different account may have been chosen while this was in flight.
             if filter == accountFilter { list.value = $0 }
         }
     }
 
     public func syncAndRefresh() async {
-        await run(\.action, { [service] in try await service.sync() }) { [self] _ in action.value += 1 }
+        await run(\.action, key: "", { [service] in try await service.sync() }) { [self] _ in action.value += 1 }
         if case .idle = action.state { await refresh() }
     }
 
     public func open(_ id: String) async {
         openConversation = id
         thread.value = []
-        await run(\.thread, { [service] in try await service.messages(conversationID: id) }) { [self] in
+        await run(\.thread, key: id, { [service] in try await service.messages(conversationID: id) }) { [self] in
             if openConversation == id { thread.value = $0 }
         }
     }
@@ -85,9 +117,9 @@ public final class InboxModel {
     /// Runs the search for the current query; an empty query clears the results without asking the hub.
     public func runSearch() async {
         search.generation += 1 // cancels anything in flight for the previous query
-        guard isSearching else { search.value = []; search.state = .idle; return }
+        guard isSearching else { search.value = []; search.state = .idle; search.key = query; return }
         let q = query
-        await run(\.search, { [service] in try await service.search(q) }) { [self] in
+        await run(\.search, key: q, { [service] in try await service.search(q) }) { [self] in
             if q == query { search.value = $0 }
         }
     }

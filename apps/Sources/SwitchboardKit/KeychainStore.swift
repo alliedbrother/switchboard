@@ -6,8 +6,13 @@ import Security
 /// write leaves the previous pairing in place.
 public final class KeychainStore: CredentialStore, @unchecked Sendable {
     private let service: String
+    private let delete: @Sendable (CFDictionary) -> OSStatus
 
-    public init(service: String = "app.switchboard.device") { self.service = service }
+    /// `delete` is replaced in tests, which never reach the real Keychain.
+    public init(service: String = "app.switchboard.device", delete: @escaping @Sendable (CFDictionary) -> OSStatus = { SecItemDelete($0) }) {
+        self.service = service
+        self.delete = delete
+    }
 
     private var key: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "hub-pairing"]
@@ -38,5 +43,10 @@ public final class KeychainStore: CredentialStore, @unchecked Sendable {
         guard status == errSecSuccess else { throw HubError.badRequest("The Keychain refused the pairing (\(status)).") }
     }
 
-    public func clear() { SecItemDelete(key as CFDictionary) }
+    public func clear() throws {
+        let status = delete(key as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw HubError.badRequest("The Keychain would not remove the pairing (\(status)).")
+        }
+    }
 }

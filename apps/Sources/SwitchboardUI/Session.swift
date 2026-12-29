@@ -77,9 +77,25 @@ public final class Session {
         }
     }
 
-    /// Drops the pairing on this Mac only; the hub still lists this device.
-    public func forget(notice: String? = nil) {
-        store.clear()
+    /// Drops the pairing on this Mac only; the hub still lists this device. If the saved pairing cannot be
+    /// deleted the Mac stays paired and says so, since forgetting in memory alone would bring it back at the
+    /// next launch. `hubRefused` detaches anyway: the hub no longer accepts the token, so nothing is lost.
+    public func forget(notice: String? = nil, hubRefused: Bool = false) {
+        do {
+            try store.clear()
+        } catch {
+            let why = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            if !hubRefused {
+                self.notice = "Could not forget this Mac: \(why) It is still paired."
+                return
+            }
+            detach(notice: "\(notice ?? "") The saved pairing could not be deleted: \(why)".trimmingCharacters(in: .whitespaces))
+            return
+        }
+        detach(notice: notice)
+    }
+
+    private func detach(notice: String?) {
         inbox = nil; accounts = nil; client = nil
         self.notice = notice
     }
@@ -90,9 +106,9 @@ public final class Session {
         guard let client else { return }
         do {
             try await client.revokeThisDevice()
-            forget(notice: "This Mac was removed from the hub.")
+            forget(notice: "This Mac was removed from the hub.", hubRefused: true)
         } catch HubError.unauthorized {
-            forget(notice: "The hub had already removed this Mac.")
+            forget(notice: "The hub had already removed this Mac.", hubRefused: true)
         } catch {
             notice = "Could not revoke at the hub: \((error as? LocalizedError)?.errorDescription ?? "\(error)"). This Mac is still paired."
         }

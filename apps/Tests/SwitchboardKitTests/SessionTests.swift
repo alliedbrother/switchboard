@@ -82,5 +82,34 @@ extension StubbedNetwork {
         #expect(s.inbox != nil)
         #expect(s.notice?.contains("still paired") == true)
     }
+
+    // Intent (finding "mac-forget-failure"): Forget never claims success when the saved pairing could not be
+    // deleted; the Mac stays paired and says why.
+    @Test func forgetFailureKeepsThePairingAndIsShown() async throws {
+        let store = FailingClearStore()
+        try store.save(hub: URL(string: "https://hub.example.net")!, token: "t")
+        let s = session(store)
+        s.forget()
+        #expect(s.inbox != nil)
+        #expect(s.notice?.contains("Could not forget this Mac") == true)
+        #expect(s.notice?.contains("still paired") == true)
+    }
+
+    @Test func aHubRefusalDetachesEvenWhenTheSavedPairingCannotBeDeleted() async throws {
+        let store = FailingClearStore()
+        try store.save(hub: URL(string: "https://hub.example.net")!, token: "t")
+        let s = session(store)
+        s.forget(notice: "The hub no longer accepts this Mac.", hubRefused: true)
+        #expect(s.inbox == nil)
+        #expect(s.notice?.contains("could not be deleted") == true)
+    }
 }
 }
+
+struct FailingClearStore: CredentialStore {
+    private let inner = MemoryCredentialStore()
+    func load() -> (hub: URL, token: String)? { inner.load() }
+    func save(hub: URL, token: String) throws { try inner.save(hub: hub, token: token) }
+    func clear() throws { throw HubError.badRequest("The Keychain would not remove the pairing (-25293).") }
+}
+
