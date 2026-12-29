@@ -60,14 +60,12 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 -- A message is indexed once per account while visible; a staged copy is unique only within the folder being
 -- rebuilt, so one folder's abandoned rebuild cannot block another folder from staging the same message.
-DROP INDEX IF EXISTS messages_identity;
 CREATE UNIQUE INDEX IF NOT EXISTS messages_identity_v2 ON messages(account, message_id, live, (CASE WHEN live=0 THEN folder ELSE '' END)) WHERE message_id != '';
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(account, thread_key);
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   subject, sender, body, tokenize='unicode61 remove_diacritics 2');
-DROP TRIGGER IF EXISTS messages_ai;
-CREATE TRIGGER messages_ai AFTER INSERT ON messages WHEN new.live=1 BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages WHEN new.live=1 BEGIN
   INSERT INTO messages_fts(rowid, subject, sender, body) VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr, new.body);
 END;
 CREATE TRIGGER IF NOT EXISTS messages_publish AFTER UPDATE OF live ON messages WHEN old.live=0 AND new.live=1 BEGIN
@@ -93,26 +91,51 @@ func Open(path string) (*Store, error) {
 	}
 	// One connection keeps SQLite from returning SQLITE_BUSY between sync and API writes.
 	db.SetMaxOpenConns(1)
-	// One transaction: the live insert trigger is dropped and recreated, and another process opening the
-	// same file must never see the gap, where mail would be stored without a search row.
-	// BEGIN IMMEDIATE takes the write lock up front, so busy_timeout applies while another process writes.
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	if err == nil {
-		if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err == nil {
-			if _, err = conn.ExecContext(ctx, schema); err == nil {
-				_, err = conn.ExecContext(ctx, "COMMIT")
-			} else {
-				conn.ExecContext(ctx, "ROLLBACK")
-			}
-		}
-		conn.Close()
-	}
-	if err != nil {
+	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// schemaVersion is bumped when a trigger or index changes shape. The old ones are dropped once, inside the same
+// transaction that creates the new ones; every later open leaves the schema untouched, so another process
+// never sees mail stored without its search row.
+const schemaVersion = 2
+
+func migrate(db *sql.DB) error {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// BEGIN IMMEDIATE takes the write lock up front, so busy_timeout applies while another process writes.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	fail := func(err error) error { conn.ExecContext(ctx, "ROLLBACK"); return err }
+	var version int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fail(err)
+	}
+	if version < schemaVersion {
+		for _, q := range []string{"DROP TRIGGER IF EXISTS messages_ai", "DROP INDEX IF EXISTS messages_identity"} {
+			if _, err := conn.ExecContext(ctx, q); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	if _, err := conn.ExecContext(ctx, schema); err != nil {
+		return fail(err)
+	}
+	if version < schemaVersion {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
+			return fail(err)
+		}
+	}
+	_, err = conn.ExecContext(ctx, "COMMIT")
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }

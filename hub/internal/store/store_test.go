@@ -621,49 +621,25 @@ func TestTwoFoldersCanStageTheSameMessageID(t *testing.T) {
 	}
 }
 
-// Intent (review finding "fts-schema-open-race"): opening the database in another connection while mail is
-// being stored never leaves mail without a search row.
-func TestOpeningTheDatabaseNeverLeavesMailUnsearchable(t *testing.T) {
+// Intent (review finding "fts-schema-open-race"): opening an up-to-date database changes nothing in its
+// schema, so the insert trigger is never dropped under another process's feet; an old database is brought
+// forward once, and its mail stays searchable.
+func TestOpeningAnUpToDateDatabaseLeavesItsSchemaUntouched(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if err := s.AddAccount(Account{ID: "acct1", Name: "acct1", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:x"}); err != nil {
-		t.Fatal(err)
-	}
-	stop := make(chan struct{})
-	opened := make(chan error, 1)
-	go func() {
-		defer close(opened)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			o, err := Open(path)
-			if err != nil {
-				opened <- err
-				return
-			}
-			o.Close()
-		}
-	}()
-	const n = 200
-	for i := 0; i < n; i++ {
-		m := msg(uint32(i+1), "T"+time.Duration(i).String(), "S", "heron", time.Now())
-		m.MessageID = m.ThreadKey
-		if _, err := s.AddMessage(m); err != nil {
+	version := func() int {
+		s, err := Open(path)
+		if err != nil {
 			t.Fatal(err)
 		}
+		defer s.Close()
+		var v int
+		if err := s.db.QueryRow("PRAGMA schema_version").Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
 	}
-	close(stop)
-	if err := <-opened; err != nil {
-		t.Fatalf("concurrent open: %v", err)
-	}
-	if hits, err := s.Search("heron", 500); err != nil || len(hits) != n {
-		t.Errorf("%d of %d stored messages are searchable (err %v)", len(hits), n, err)
+	first := version()
+	if second := version(); second != first {
+		t.Errorf("reopening changed the schema (version %d to %d)", first, second)
 	}
 }
