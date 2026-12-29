@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/switchboard-app/switchboard/hub/internal/connector"
@@ -22,7 +24,38 @@ type Hub struct {
 	Resolver secret.Resolver
 	Now      func() time.Time
 
-	mu sync.Mutex // one sync at a time keeps cursors and thread merges consistent
+	// LockPath names a file whose lock is held across account changes and syncs by every process using the
+	// same data directory, so a command-line sync and the server never interleave with a removal.
+	LockPath string
+
+	mu sync.Mutex // the same boundary between goroutines of this process
+}
+
+// Lock takes the hub-wide lifecycle lock: nothing else adds, removes, seeds or syncs accounts until the
+// returned function is called. Backup and restore hold it too.
+func (h *Hub) Lock() (func(), error) { return h.lock() }
+
+func (h *Hub) lock() (func(), error) {
+	h.mu.Lock()
+	if h.LockPath == "" {
+		return h.mu.Unlock, nil
+	}
+	f, err := os.OpenFile(h.LockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != nil {
+			f.Close()
+		}
+	}
+	if err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		h.mu.Unlock()
+	}, nil
 }
 
 func (h *Hub) now() time.Time {
@@ -96,8 +129,11 @@ func (h *Hub) connectorFor(a store.Account) (connector.Connector, error) {
 // It reads the account again under the lock, so work queued before a removal or a re-add syncs the
 // account as it is now, or nothing if it is gone.
 func (h *Hub) SyncAccount(ctx context.Context, a store.Account) (int, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	unlock, err := h.lock()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	cur, ok, err := h.Store.Account(a.ID)
 	if err != nil || !ok {
 		return 0, err
@@ -146,52 +182,83 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	if h.Vault == nil {
 		return store.Account{}, ErrInvalid{"adding accounts needs the encrypted vault (master_key_file)"}
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	unlock, err := h.lock()
+	if err != nil {
+		return store.Account{}, err
+	}
+	defer unlock()
 	id := store.AccountID(req.Addr, req.User)
 	a := store.Account{ID: id, Name: req.Name, Kind: "imap", Addr: req.Addr, Security: req.Security, User: req.User,
 		Folders: req.Folders, SecretName: "vault:imap-" + id}
 	if err := h.Store.AddAccount(a); err != nil {
 		return store.Account{}, err
 	}
-	rollback := func() { h.Store.DeleteAccount(id); h.Vault.Delete("imap-" + id) }
-	if err := h.Vault.Set("imap-"+id, req.Password); err != nil {
+	secretName := "imap-" + id
+	rollback := func() error { return errors.Join(h.Store.RemoveAccount(id, false), h.drainCleanups()) }
+	if err := h.Store.OwnSecret(secretName); err != nil {
 		rollback()
 		return store.Account{}, err
 	}
+	if err := h.Vault.Set(secretName, req.Password); err != nil {
+		return store.Account{}, errors.Join(err, rollback())
+	}
 	if _, err := h.syncLocked(ctx, a); err != nil {
-		rollback()
-		return store.Account{}, err
+		return store.Account{}, errors.Join(err, rollback())
+	}
+	if err := h.Store.ClearSeedRemoved(id); err != nil {
+		return store.Account{}, errors.Join(err, rollback())
 	}
 	got, _, err := h.Store.Account(id)
 	return got, err
 }
 
-// RemoveAccount waits for a running sync, deletes the mail and cursors, and deletes the credential only
-// when the hub created it for this account; a config-declared credential is the operator's to manage.
+// drainCleanups deletes the credentials of removed accounts that the hub created. A failure leaves the name
+// pending, so the next removal, add or start retries it.
+func (h *Hub) drainCleanups() error {
+	if h.Vault == nil {
+		return nil
+	}
+	names, err := h.Store.PendingCleanups()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, n := range names {
+		if err := h.Vault.Delete(n); err != nil {
+			errs = append(errs, fmt.Errorf("deleting credential %q: %w", n, err))
+			continue
+		}
+		errs = append(errs, h.Store.CleanupDone(n))
+	}
+	return errors.Join(errs...)
+}
+
+// RemoveAccount waits for a running sync and deletes the mail and cursors. The credential is deleted only
+// when the hub created it (a config-declared one is the operator's); if that deletion fails it stays
+// pending and every later removal retries it.
 func (h *Hub) RemoveAccount(id string) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	a, ok, err := h.Store.Account(id)
-	if err != nil || !ok {
+	unlock, err := h.lock()
+	if err != nil {
 		return err
 	}
-	if err := h.Store.DeleteAccount(id); err != nil {
+	defer unlock()
+	if _, ok, err := h.Store.Account(id); err != nil {
 		return err
+	} else if ok {
+		if err := h.Store.RemoveAccount(id, true); err != nil {
+			return err
+		}
 	}
-	if err := h.Store.MarkSeedRemoved(id); err != nil {
-		return err
-	}
-	if own := "vault:imap-" + id; h.Vault != nil && a.SecretName == own {
-		return h.Vault.Delete("imap-" + id)
-	}
-	return nil
+	return h.drainCleanups()
 }
 
 // Seed adds or updates accounts declared in the config file, except those the operator removed.
 func (h *Hub) Seed(accts []store.Account) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	unlock, err := h.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	for _, a := range accts {
 		if gone, err := h.Store.SeedRemoved(a.ID); err != nil {
 			return err
@@ -202,7 +269,7 @@ func (h *Hub) Seed(accts []store.Account) error {
 			return err
 		}
 	}
-	return nil
+	return h.drainCleanups()
 }
 
 // CheckSecrets resolves every declared account's credential, so a missing,

@@ -46,7 +46,7 @@ func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &hub.Hub{Store: st, Vault: v, Resolver: secret.Resolver{Vault: v, AllowPlaintext: cfg.AllowPlaintextSecrets}}
+	h := &hub.Hub{Store: st, Vault: v, LockPath: filepath.Join(cfg.DataDir, "lifecycle.lock"), Resolver: secret.Resolver{Vault: v, AllowPlaintext: cfg.AllowPlaintextSecrets}}
 	if err := h.Seed(cfg.StoreAccounts()); err != nil {
 		st.Close()
 		return nil, err

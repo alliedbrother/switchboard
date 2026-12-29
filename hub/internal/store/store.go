@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS folder_refs (
   PRIMARY KEY (account, folder, uidvalidity, uid)
 );
 CREATE TABLE IF NOT EXISTS seed_removed (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS owned_secrets (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS pending_cleanup (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
   account TEXT NOT NULL,
@@ -127,10 +129,94 @@ func (s *Store) AddAccount(a Account) error {
 	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 		return ErrAccountExists
 	}
-	if err == nil {
-		_, err = s.db.Exec(`DELETE FROM seed_removed WHERE id=?`, a.ID)
-	}
 	return err
+}
+
+// ClearSeedRemoved lets a config-declared account be seeded again; the hub calls it once a re-added account
+// has logged in, so a rejected re-add leaves the removal in force.
+func (s *Store) ClearSeedRemoved(id string) error {
+	_, err := s.db.Exec(`DELETE FROM seed_removed WHERE id=?`, id)
+	return err
+}
+
+// OwnSecret records that the hub created the vault entry `name`, and drops any cleanup still pending for the
+// same name, so a replacement account's credential is never deleted by an earlier removal's retry.
+func (s *Store) OwnSecret(name string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO owned_secrets(name) VALUES (?)`, name); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pending_cleanup WHERE name=?`, name); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PendingCleanups lists hub-created credentials whose account is gone but whose deletion has not finished.
+func (s *Store) PendingCleanups() ([]string, error) {
+	rows, err := s.db.Query(`SELECT name FROM pending_cleanup ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// CleanupDone forgets a pending cleanup once its credential is deleted.
+func (s *Store) CleanupDone(name string) error {
+	_, err := s.db.Exec(`DELETE FROM pending_cleanup WHERE name=?`, name)
+	return err
+}
+
+// RemoveAccount deletes the account with its mail and cursors and, in the same transaction, records that a
+// config-declared account stays removed (tombstone) and that its hub-created credential awaits deletion.
+func (s *Store) RemoveAccount(id string, tombstone bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var secretName string
+	if err := tx.QueryRow(`SELECT secret_name FROM accounts WHERE id=?`, id).Scan(&secretName); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	for _, q := range []string{`DELETE FROM messages WHERE account=?`, `DELETE FROM folder_refs WHERE account=?`, `DELETE FROM sync_state WHERE account=?`, `DELETE FROM accounts WHERE id=?`} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	if tombstone {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO seed_removed(id) VALUES (?)`, id); err != nil {
+			return err
+		}
+	}
+	if name, ok := strings.CutPrefix(secretName, "vault:"); ok {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM owned_secrets WHERE name=?`, name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			if _, err := tx.Exec(`DELETE FROM owned_secrets WHERE name=?`, name); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO pending_cleanup(name) VALUES (?)`, name); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // MarkSeedRemoved records that the operator removed a config-declared account, so restarting the hub

@@ -2,8 +2,10 @@ package hub_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -17,15 +19,23 @@ import (
 
 func newHub(t *testing.T) *hub.Hub {
 	t.Helper()
-	dir := t.TempDir()
+	return newHubIn(t, t.TempDir())
+}
+
+// newHubIn opens a hub handle on the data in dir; calling it twice with one dir gives two handles, as a
+// running server and a command-line sync are.
+func newHubIn(t *testing.T, dir string) *hub.Hub {
+	t.Helper()
 	st, err := store.Open(filepath.Join(dir, "hub.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
 	key := filepath.Join(dir, "master.key")
-	if err := secret.GenerateMasterKey(key); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(key); err != nil {
+		if err := secret.GenerateMasterKey(key); err != nil {
+			t.Fatal(err)
+		}
 	}
 	k, err := secret.LoadMasterKey(key)
 	if err != nil {
@@ -35,7 +45,7 @@ func newHub(t *testing.T) *hub.Hub {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &hub.Hub{Store: st, Vault: v, Resolver: secret.Resolver{Vault: v}}
+	return &hub.Hub{Store: st, Vault: v, Resolver: secret.Resolver{Vault: v}, LockPath: filepath.Join(dir, "lifecycle.lock")}
 }
 
 // gate is a TCP front for the mail server that holds every new connection without answering while
@@ -181,5 +191,143 @@ func TestRemovedSeededAccountStaysRemovedAcrossRestart(t *testing.T) {
 	}
 	if accts, _ := h.Store.Accounts(); len(accts) != 0 {
 		t.Errorf("removed seeded account came back: %+v", accts)
+	}
+}
+
+// Intent (finding "account-removal-sync-race", round four): a sync run by another process (the command-line
+// sync) holds the same lifecycle boundary as the server, so a removal waits for it and the re-added account
+// is never written by the old sync.
+func TestSyncInAnotherHubHandleBlocksRemovalAndLeavesTheReplacement(t *testing.T) {
+	dir := t.TempDir()
+	server, cli := newHubIn(t, dir), newHubIn(t, dir)
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	g := newGate(t, mail.Addr)
+	req := hub.AddAccountRequest{Name: "mail", Addr: g.addr, Security: "none", User: testmail.User, Password: testmail.Password}
+	first, err := server.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.stalled.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	syncDone := make(chan struct{})
+	go func() { cli.SyncAccount(ctx, first); close(syncDone) }()
+	time.Sleep(200 * time.Millisecond)
+	removed := make(chan error, 1)
+	go func() { removed <- server.RemoveAccount(first.ID) }()
+	select {
+	case <-removed:
+		t.Fatal("the server removed the account while the command-line sync was still writing")
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	<-syncDone
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	g.stalled.Store(false)
+	req.Name = "replacement"
+	again, err := server.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur, _, _ := server.Store.Account(again.ID); cur.Name != "replacement" {
+		t.Errorf("replacement was overwritten: %+v", cur)
+	}
+}
+
+// Intent (finding "seeded-account-lifecycle", round four): a rejected re-add of a removed config account
+// leaves it removed after restart; a successful one brings it back; an operator's credential is never
+// deleted because its name looks like a generated one.
+func TestRejectedReAddKeepsASeededAccountRemoved(t *testing.T) {
+	h := newHub(t)
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	id := store.AccountID(mail.Addr, testmail.User)
+	seeded := store.Account{ID: id, Name: "seeded", Kind: "imap", Addr: mail.Addr, Security: "none", User: testmail.User, Folders: []string{"INBOX"}, SecretName: "vault:imap-" + id}
+	h.Vault.Set("imap-"+id, testmail.Password) // the operator made this entry; its name matches the generated pattern
+	if err := h.Seed([]store.Account{seeded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RemoveAccount(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := h.Vault.Get("imap-" + id); !ok {
+		t.Fatal("removal deleted a credential the hub never created")
+	}
+	bad := hub.AddAccountRequest{Name: "again", Addr: mail.Addr, Security: "none", User: testmail.User, Password: "wrong"}
+	if _, err := h.AddAccount(context.Background(), bad); err == nil {
+		t.Fatal("wrong password accepted")
+	}
+	h.Seed([]store.Account{seeded}) // the next start
+	if accts, _ := h.Store.Accounts(); len(accts) != 0 {
+		t.Errorf("a rejected re-add let the removed account come back: %+v", accts)
+	}
+	bad.Password = testmail.Password
+	if _, err := h.AddAccount(context.Background(), bad); err != nil {
+		t.Fatal(err)
+	}
+	if gone, _ := h.Store.SeedRemoved(id); gone {
+		t.Error("a successful re-add left the removal in force")
+	}
+}
+
+// failingVault fails deletions while fail is set.
+type failingVault struct {
+	secret.Store
+	fail bool
+}
+
+func (f *failingVault) Delete(n string) error {
+	if f.fail {
+		return errors.New("keychain is locked")
+	}
+	return f.Store.Delete(n)
+}
+
+// Intent (finding "account-removal-credential-cleanup"): when deleting the credential of a removed account
+// fails, the failure is reported, the cleanup stays pending, and the next removal finishes it without
+// touching a replacement's credential.
+func TestFailedCredentialDeletionIsRetried(t *testing.T) {
+	h := newHub(t)
+	fv := &failingVault{Store: h.Vault}
+	h.Vault = fv
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	req := hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password}
+	a, err := h.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv.fail = true
+	if err := h.RemoveAccount(a.ID); err == nil {
+		t.Fatal("a failed credential deletion was reported as success")
+	}
+	if pend, _ := h.Store.PendingCleanups(); len(pend) != 1 {
+		t.Fatalf("pending cleanups = %v", pend)
+	}
+	fv.fail = false
+	if err := h.RemoveAccount(a.ID); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, ok, _ := h.Vault.Get("imap-" + a.ID); ok {
+		t.Error("the orphaned credential survived the retry")
+	}
+	if pend, _ := h.Store.PendingCleanups(); len(pend) != 0 {
+		t.Errorf("still pending: %v", pend)
+	}
+
+	// A replacement added while a cleanup is pending keeps its credential.
+	fv.fail = true
+	b, _ := h.AddAccount(context.Background(), req)
+	h.RemoveAccount(b.ID)
+	fv.fail = false
+	c, err := h.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.RemoveAccount("no-such-account") // retries any pending cleanup
+	if pw, ok, _ := h.Vault.Get("imap-" + c.ID); !ok || pw != testmail.Password {
+		t.Error("a pending cleanup deleted the replacement's credential")
 	}
 }
