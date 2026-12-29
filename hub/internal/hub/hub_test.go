@@ -432,6 +432,7 @@ func TestPendingCleanupIsResolvedBeforeACredentialNameIsReused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.RemoveAccount("no-such-account") // a retry while the replacement is live
 	if err := h.RemoveAccount(c.ID); err != nil {
 		t.Fatal(err)
 	}
