@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/switchboard-app/switchboard/hub/internal/api"
@@ -74,7 +75,7 @@ func OpenWith(cfg *config.Config, lenient bool) (*App, error) {
 // goos and newKeychain are replaced by tests, which never reach the real Keychain.
 var (
 	goos        = runtime.GOOS
-	newKeychain = func() secret.Store { return secret.NewKeychain("switchboard-hub") }
+	newKeychain = func(service string) secret.Store { return secret.NewKeychain(service) }
 )
 
 // openSecrets picks where credentials live: the macOS Keychain on a Mac unless a master key file is
@@ -85,7 +86,11 @@ func openSecrets(cfg *config.Config) (secret.Store, error) {
 		if goos != "darwin" {
 			return nil, fmt.Errorf("config: secret_backend keychain needs macOS")
 		}
-		return newKeychain(), nil
+		ns, err := keychainNamespace(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		return newKeychain("switchboard-hub." + ns), nil
 	}
 	if cfg.MasterKeyFile == "" {
 		return nil, fmt.Errorf("config: master_key_file is required (create one with: switchboard-hub keygen -out FILE)")
@@ -122,4 +127,21 @@ func (a *App) SyncLoop(ctx context.Context) {
 			run()
 		}
 	}
+}
+
+// keychainNamespace is a random name kept in the data directory, so two hubs under one macOS login never
+// share the admin token or a mailbox credential, and a hub finds its own items again after a restart.
+func keychainNamespace(dataDir string) (string, error) {
+	path := filepath.Join(dataDir, "keychain-id")
+	if b, err := os.ReadFile(path); err == nil {
+		if id := strings.TrimSpace(string(b)); len(id) == 32 {
+			return id, nil
+		}
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(raw)
+	return id, os.WriteFile(path, []byte(id+"\n"), 0o600)
 }

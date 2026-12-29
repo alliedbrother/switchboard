@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -21,8 +22,14 @@ type Store interface {
 // Tests replace it, so they never reach a real Keychain.
 type KeychainExec func(stdin string, args ...string) (stdout string, exit int, err error)
 
+const securityTool = "/usr/bin/security"
+
 func execSecurity(stdin string, args ...string) (string, int, error) {
-	cmd := exec.Command("/usr/bin/security", args...)
+	return execTool(securityTool, stdin, args...)
+}
+
+func execTool(tool, stdin string, args ...string) (string, int, error) {
+	cmd := exec.Command(tool, args...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.Output()
 	var ee *exec.ExitError
@@ -46,6 +53,12 @@ type Keychain struct {
 }
 
 func NewKeychain(service string) *Keychain { return &Keychain{Service: service, Run: execSecurity} }
+
+// NewKeychainWithTool talks to another program that speaks the security tool's commands. Tests use it to run
+// the real process boundary (stdin, exit statuses) against a disposable stand-in.
+func NewKeychainWithTool(service, tool string) *Keychain {
+	return &Keychain{Service: service, Run: func(stdin string, args ...string) (string, int, error) { return execTool(tool, stdin, args...) }}
+}
 
 func (k *Keychain) run(stdin string, args ...string) (string, int, error) {
 	if k.Run == nil {
@@ -116,22 +129,31 @@ func (k *Keychain) SetMany(entries map[string]string) error {
 		val   string
 		found bool
 	}
+	names := make([]string, 0, len(entries))
+	for n := range entries {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	// Everything is read before anything is written, so a failed read changes nothing.
 	prev := map[string]was{}
-	for name, val := range entries {
+	for _, name := range names {
 		old, found, err := k.Get(name)
 		if err != nil {
 			return err
 		}
 		prev[name] = was{old, found}
-		if err := k.Set(name, val); err != nil {
-			for n, w := range prev {
-				if w.found {
-					k.Set(n, w.val)
+	}
+	for i, name := range names {
+		if err := k.Set(name, entries[name]); err != nil {
+			errs := []error{err}
+			for _, n := range names[:i+1] {
+				if w := prev[n]; w.found {
+					errs = append(errs, k.Set(n, w.val))
 				} else {
-					k.Delete(n)
+					errs = append(errs, k.Delete(n))
 				}
 			}
-			return err
+			return errors.Join(errs...)
 		}
 	}
 	return nil

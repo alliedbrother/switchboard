@@ -22,31 +22,43 @@ func (s *memStore) SetMany(e map[string]string) error {
 func (s *memStore) Delete(n string) error { delete(s.m, n); return nil }
 
 func TestMain(m *testing.M) {
-	newKeychain = func() secret.Store { panic("a test reached the real Keychain constructor") }
+	newKeychain = func(string) secret.Store { panic("a test reached the real Keychain constructor") }
 	os.Exit(m.Run())
 }
 
-func withBackend(t *testing.T, os string) *memStore {
+// withBackend stands in for one macOS login: every service name gets its own disposable store, as separate
+// Keychain services do, and the stores are returned by service.
+func withBackend(t *testing.T, os string) map[string]*memStore {
 	t.Helper()
-	mem := &memStore{m: map[string]string{}}
+	services := map[string]*memStore{}
 	oldGoos, oldNew := goos, newKeychain
-	goos, newKeychain = os, func() secret.Store { return mem }
+	goos, newKeychain = os, func(service string) secret.Store {
+		if services[service] == nil {
+			services[service] = &memStore{m: map[string]string{}}
+		}
+		return services[service]
+	}
 	t.Cleanup(func() { goos, newKeychain = oldGoos, oldNew })
-	return mem
+	return services
 }
 
 // Intent (finding "mac-hub-credential-backend"): on macOS without a master key file the hub keeps its
 // admin token in the Keychain; with one, or on Linux, it keeps them in the encrypted file.
 func TestMacHubUsesTheKeychainAndLinuxTheEncryptedFile(t *testing.T) {
-	mem := withBackend(t, "darwin")
+	services := withBackend(t, "darwin")
 	c := cfg(t, func(c *config.Config) { c.MasterKeyFile = "" })
 	a, err := Open(c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.Close()
-	if mem.m["admin-token"] != a.AdminToken || len(a.AdminToken) != 64 {
-		t.Errorf("admin token is not in the keychain store: %v", mem.m)
+	if len(services) != 1 {
+		t.Fatalf("services = %v", services)
+	}
+	for _, mem := range services {
+		if mem.m["admin-token"] != a.AdminToken || len(a.AdminToken) != 64 {
+			t.Errorf("admin token is not in the keychain store: %v", mem.m)
+		}
 	}
 	if _, err := os.Stat(c.VaultPath); err == nil {
 		t.Error("an encrypted vault file was created on the keychain path")
@@ -69,5 +81,43 @@ func TestMacHubUsesTheKeychainAndLinuxTheEncryptedFile(t *testing.T) {
 	}
 	if _, err := Open(cfg(t, func(c *config.Config) { c.SecretBackend = "keychain" })); err == nil {
 		t.Error("keychain backend accepted on linux")
+	}
+}
+
+// Intent (finding "mac-hub-credential-backend", round four): two hubs under one macOS login never share
+// credentials, and one hub finds its own again after a restart.
+func TestTwoHubsUnderOneLoginKeepSeparateCredentials(t *testing.T) {
+	services := withBackend(t, "darwin")
+	noKey := func(c *config.Config) { c.MasterKeyFile = "" }
+	c1, c2 := cfg(t, noKey), cfg(t, noKey)
+	a1, err := Open(c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := Open(c2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.AdminToken == a2.AdminToken {
+		t.Error("two hubs share one admin token")
+	}
+	a1.Vault.Set("imap-same", "first hub's password")
+	a2.Vault.Set("imap-same", "second hub's password")
+	if v, _, _ := a1.Vault.Get("imap-same"); v != "first hub's password" {
+		t.Errorf("the second hub overwrote the first's mailbox password: %q", v)
+	}
+	a2.Vault.Delete("imap-same")
+	if _, ok, _ := a1.Vault.Get("imap-same"); !ok {
+		t.Error("the second hub removed the first's mailbox password")
+	}
+	a1.Close()
+	a2.Close()
+	again, err := Open(c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if again.AdminToken != a1.AdminToken || len(services) != 2 {
+		t.Errorf("a restarted hub did not find its own namespace (services %d)", len(services))
 	}
 }
