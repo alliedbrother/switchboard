@@ -533,41 +533,50 @@ func TestSearchStaysWholeWhileAFolderIsRebuilt(t *testing.T) {
 	}
 }
 
-// Intent (finding "remaining-rejection-evidence"): a rebuild that starts exactly between a search's ranked
-// read and its snippet read neither fails the search nor hides its hit. The hook starts the writer at that
-// gap on every round; the search transaction holds the only connection, so the writer lands after it.
-func TestSearchSurvivesARebuildStartedBetweenItsReads(t *testing.T) {
-	s := withAccounts(t, "acct1")
+// Intent (finding "remaining-rejection-evidence"): a rebuild committed by another handle on the same file,
+// exactly between a search's ranked read and its snippet read, neither fails the search nor hides its hit.
+// The search reads from one snapshot; the hook runs the whole rebuild at that gap, so a search that read
+// outside its transaction would find its hit gone.
+func TestSearchSurvivesARebuildCommittedBetweenItsReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Close() })
+	if err := s.AddAccount(Account{ID: "acct1", Name: "acct1", Kind: "imap", Addr: "a:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:a"}); err != nil {
+		t.Fatal(err)
+	}
 	base := msg(1, "T", "Pelican plan", "pelican body", time.Now())
 	if _, err := s.AddMessage(base); err != nil {
 		t.Fatal(err)
 	}
+	var rebuildErr error
+	betweenSearchReads = func() {
+		m := base
+		m.UIDValidity, m.Staged = 2, true
+		for _, step := range []func() error{
+			func() error { return other.BeginRebuild("acct1", "INBOX") },
+			func() error { _, err := other.AddMessage(m); return err },
+			func() error { return other.CommitRebuild("acct1", "INBOX", 2, 1) },
+		} {
+			if rebuildErr = step(); rebuildErr != nil {
+				return
+			}
+		}
+	}
 	t.Cleanup(func() { betweenSearchReads = func() {} })
-	for v := uint32(2); v < 40; v++ {
-		done := make(chan error, 1)
-		betweenSearchReads = func() {
-			go func() {
-				if err := s.BeginRebuild("acct1", "INBOX"); err != nil {
-					done <- err
-					return
-				}
-				m := base
-				m.UIDValidity, m.Staged = v, true
-				if _, err := s.AddMessage(m); err != nil {
-					done <- err
-					return
-				}
-				done <- s.CommitRebuild("acct1", "INBOX", v, 1)
-			}()
-		}
-		hits, err := s.Search("pelican", 10)
-		betweenSearchReads = func() {}
-		if err != nil || len(hits) != 1 {
-			t.Fatalf("round %d: %d hits, err %v", v, len(hits), err)
-		}
-		if err := <-done; err != nil {
-			t.Fatalf("round %d: rebuild: %v", v, err)
-		}
+	hits, err := s.Search("pelican", 10)
+	if rebuildErr != nil {
+		t.Fatalf("rebuild: %v", rebuildErr)
+	}
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("%d hits, err %v", len(hits), err)
 	}
 }
 
