@@ -44,9 +44,15 @@ type Account struct {
 // maxBody bounds the text kept per message; maxRaw bounds what is fetched, so
 // attachments cannot exhaust memory; batchSize bounds messages in flight.
 const (
-	maxBody   = 256 << 10
-	maxRaw    = 1 << 20
-	batchSize = 25
+	maxBody = 256 << 10
+	maxRaw  = 1 << 20
+)
+
+// batchSize and afterBatch are variables so a test can stop a sync between two batches, which is the only
+// way to leave a rebuild partly staged.
+var (
+	batchSize  = 25
+	afterBatch = func() {}
 )
 
 // Connector reads one IMAP account and never writes to it.
@@ -225,6 +231,7 @@ func syncFolder(ctx context.Context, c *imapclient.Client, a Account, folder str
 			// A message that cannot be parsed is skipped; a storage failure above is not.
 			maxUID = max(maxUID, uint32(b.UID))
 		}
+		afterBatch()
 	}
 	return added, finish(maxUID)
 }

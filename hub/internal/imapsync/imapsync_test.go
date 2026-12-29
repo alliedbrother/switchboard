@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -193,6 +194,63 @@ func TestUIDValidityChangeReplacesFolderOnlyAfterFetchSucceeds(t *testing.T) {
 	}
 	if v, last, _ := st.SyncPosition(acctID, "INBOX"); v != 1 || last != 6 {
 		t.Errorf("position = %d/%d, want 1/6", v, last)
+	}
+}
+
+// Intent (finding "uid-rebuild-isolation-and-dedup"): a rebuild interrupted after it has staged part of
+// the folder leaves every conversation people could see unchanged, and the next sync finishes it without
+// duplicating anything.
+func TestRebuildInterruptedAfterStagingPartOfTheFolderKeepsTheOldMail(t *testing.T) {
+	srv, st, acct, path := setup(t)
+	srv.AppendFixtures()
+	sync(t, acct, st)
+	before, _ := st.Conversations("", 50, 0)
+	flagsBefore := srv.Flags()
+	st.SetSyncPosition(acctID, "INBOX", 99, 6)
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE messages SET uidvalidity=99`); err != nil {
+		t.Fatal(err)
+	}
+
+	oldBatch, oldHook := batchSize, afterBatch
+	defer func() { batchSize, afterBatch = oldBatch, oldHook }()
+	batchSize = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	batches := 0
+	afterBatch = func() {
+		if batches++; batches == 2 {
+			cancel()
+		}
+	}
+	if _, err := Sync(ctx, acct, st); err == nil {
+		t.Fatal("interrupted rebuild reported success")
+	}
+	var staged int
+	raw.QueryRow(`SELECT COUNT(*) FROM messages WHERE live=0`).Scan(&staged)
+	if staged != 4 {
+		t.Fatalf("%d messages staged, want the first two batches (4): the interruption happened outside the folder", staged)
+	}
+	if got, _ := st.Conversations("", 50, 0); !reflect.DeepEqual(before, got) {
+		t.Errorf("visible conversations changed by a half-staged rebuild:\nwant %+v\n got %+v", before, got)
+	}
+	if n, _ := st.MessageCount(); n != 6 {
+		t.Errorf("visible messages = %d, want 6", n)
+	}
+
+	batchSize, afterBatch = oldBatch, oldHook
+	sync(t, acct, st)
+	if n, _ := st.MessageCount(); n != 6 {
+		t.Errorf("messages after the finished rebuild = %d, want 6", n)
+	}
+	if got, _ := st.Conversations("", 50, 0); len(got) != len(before) {
+		t.Errorf("conversations after rebuild = %d, want %d", len(got), len(before))
+	}
+	if !reflect.DeepEqual(flagsBefore, srv.Flags()) {
+		t.Error("the mailbox changed")
 	}
 }
 

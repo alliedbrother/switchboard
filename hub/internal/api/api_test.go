@@ -409,3 +409,44 @@ func (errBackend) AddAccount(context.Context, hub.AddAccountRequest) (store.Acco
 	return store.Account{}, errors.New("unused")
 }
 func (errBackend) RemoveAccount(string) error { return nil }
+
+// Intent (finding "scenario-adverse-assertions"): a pairing code that was not redeemed in time is
+// refused over HTTP and never yields a token.
+func TestExpiredPairingCodeIsRefusedOverHTTP(t *testing.T) {
+	e := start(t)
+	code, err := e.st.NewPairingCode(10*time.Minute, time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body := e.do("POST", "/v1/pair", "", `{"code":"`+code+`","device_name":"Late phone"}`)
+	if status != 403 || strings.Contains(string(body), "token") {
+		t.Errorf("expired code redeemed: %d %s", status, body)
+	}
+	if ds, _ := e.st.Devices(); len(ds) != 0 {
+		t.Errorf("a device was created from an expired code: %+v", ds)
+	}
+}
+
+// Intent (finding "scenario-adverse-assertions"): once a device is removed, every route that serves a
+// device refuses its token, not only the inbox listing.
+func TestRevokedDeviceIsRefusedOnEveryDeviceRoute(t *testing.T) {
+	e := start(t)
+	tok := e.syncedDevice()
+	if code, _ := e.do("DELETE", "/v1/devices/current", tok, ""); code != 200 {
+		t.Fatalf("revoke = %d", code)
+	}
+	for _, r := range []struct{ method, path, body string }{
+		{"GET", "/v1/accounts", ""},
+		{"POST", "/v1/accounts", `{"name":"x","addr":"127.0.0.1:1","security":"none","user":"u","password":"p"}`},
+		{"DELETE", "/v1/accounts/abc", ""},
+		{"GET", "/v1/conversations", ""},
+		{"GET", "/v1/conversations/abc/messages", ""},
+		{"GET", "/v1/search?q=quokka", ""},
+		{"POST", "/v1/sync", ""},
+		{"DELETE", "/v1/devices/current", ""},
+	} {
+		if code, _ := e.do(r.method, r.path, tok, r.body); code != 401 {
+			t.Errorf("%s %s with a revoked token = %d, want 401", r.method, r.path, code)
+		}
+	}
+}

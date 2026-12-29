@@ -502,3 +502,23 @@ func TestSearchStaysWholeWhileAFolderIsRebuilt(t *testing.T) {
 		}
 	}
 }
+
+// Intent (finding "scenario-adverse-assertions"): a rebuild that merges a provisional thread moves only
+// its own staged mail; a visible thread filed under the same key stays where it is.
+func TestStagedThreadMergeLeavesALiveThreadUnderTheSameKey(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	live := msg(1, "SHARED", "Re: Plan", "live reply", time.Now())
+	s.AddMessage(live)
+	staged := msg(2, "SHARED", "Re: Plan", "staged reply", time.Now())
+	staged.UIDValidity, staged.Staged, staged.MessageID = 2, true, "staged@x"
+	s.AddMessage(staged)
+	if err := s.JoinThread("acct1", "SHARED", "ROOT", true); err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := s.ThreadKeyFor("acct1", live.MessageID, false); k != "SHARED" {
+		t.Errorf("the visible thread moved to %q during a staged merge", k)
+	}
+	if k, _ := s.ThreadKeyFor("acct1", "staged@x", true); k != "ROOT" {
+		t.Errorf("the staged thread = %q, want ROOT", k)
+	}
+}
