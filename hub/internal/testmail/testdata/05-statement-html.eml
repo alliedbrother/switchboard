@@ -1,0 +1,9 @@
+From: Orbit Bank <alerts@bank.example.com>
+To: sai@example.org
+Subject: Your December statement is ready
+Message-ID: <stmt-12@bank.example.com>
+Date: Thu, 10 Dec 2026 06:00:00 +0000
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><head><style>p{color:red}</style></head><body><p>Your <b>statement</b> for December is ready to view.</p></body></html>

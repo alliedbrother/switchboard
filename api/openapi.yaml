@@ -1,0 +1,179 @@
+openapi: 3.1.0
+info:
+  title: Switchboard hub API
+  version: 0.1.0
+  license: { name: AGPL-3.0-or-later, identifier: AGPL-3.0-or-later }
+servers:
+  - url: https://hub.example.net
+security:
+  - deviceToken: []
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Liveness check
+      responses:
+        "200": { description: ok }
+  /v1/pairing-codes:
+    post:
+      security: [{ adminToken: [] }]
+      summary: Create a single-use pairing code (valid 10 minutes)
+      responses:
+        "200":
+          description: The code to type or show as a QR code
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, expires_at]
+                properties:
+                  code: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/pair:
+    post:
+      security: []
+      summary: Exchange a pairing code for a per-device token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+                device_name: { type: string }
+      responses:
+        "200":
+          description: Token for this device; shown once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token: { type: string }
+        "400": { description: code missing }
+        "403": { description: code invalid, used or expired }
+        "429": { description: too many attempts from this address }
+  /v1/devices:
+    get:
+      security: [{ adminToken: [] }]
+      summary: List paired devices
+      responses:
+        "200":
+          description: Devices
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Device" }
+  /v1/conversations:
+    get:
+      summary: List conversations, newest activity first
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: Conversations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversations]
+                properties:
+                  conversations:
+                    type: array
+                    items: { $ref: "#/components/schemas/Conversation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/conversations/{id}/messages:
+    get:
+      summary: Messages of one conversation, oldest first
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages]
+                properties:
+                  messages:
+                    type: array
+                    items: { $ref: "#/components/schemas/Message" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: no such conversation }
+  /v1/search:
+    get:
+      summary: Full-text search over subjects, senders and bodies; every word must match
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+      responses:
+        "200":
+          description: Matching conversations with a snippet; the match is wrapped in square brackets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [conversation, snippet]
+                      properties:
+                        conversation: { $ref: "#/components/schemas/Conversation" }
+                        snippet: { type: string }
+        "400": { description: query has no searchable words }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/sync:
+    post:
+      summary: Sync mail now (read-only IMAP)
+      responses:
+        "200": { description: synced }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { description: a mail account failed; the error names the cause }
+components:
+  securitySchemes:
+    deviceToken: { type: http, scheme: bearer }
+    adminToken: { type: http, scheme: bearer }
+  responses:
+    Unauthorized:
+      description: Missing, wrong or revoked token
+  schemas:
+    Device:
+      type: object
+      required: [id, name, created_at, revoked]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        revoked: { type: boolean }
+    Conversation:
+      type: object
+      required: [id, account, subject, participants, last_from, last_at, message_count, snippet]
+      properties:
+        id: { type: string }
+        account: { type: string }
+        subject: { type: string }
+        participants: { type: array, items: { type: string } }
+        last_from: { type: string }
+        last_at: { type: string, format: date-time }
+        message_count: { type: integer }
+        snippet: { type: string }
+    Message:
+      type: object
+      required: [id, from, from_addr, sent_at, subject, body]
+      properties:
+        id: { type: integer }
+        from: { type: string }
+        from_addr: { type: string }
+        sent_at: { type: string, format: date-time }
+        subject: { type: string }
+        body: { type: string }

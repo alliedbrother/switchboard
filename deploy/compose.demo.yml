@@ -1,0 +1,18 @@
+# Local demo: a GreenMail IMAP server holding test mail, and the hub image reading it.
+# Test servers only; real accounts are configured with deploy/hub.example.json.
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.3
+    environment:
+      GREENMAIL_OPTS: >-
+        -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0
+        -Dgreenmail.users=sai:app-password-for-tests@example.org
+    ports: ["127.0.0.1:3143:3143", "127.0.0.1:3025:3025"]
+  hub:
+    build: ../hub
+    depends_on: [greenmail]
+    environment:
+      DEMO_IMAP_PASSWORD: app-password-for-tests
+    volumes:
+      - ./hub.demo.json:/etc/switchboard/hub.json:ro
+    ports: ["127.0.0.1:18443:8443"]

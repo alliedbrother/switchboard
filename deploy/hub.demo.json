@@ -1,0 +1,14 @@
+{
+  "listen": "0.0.0.0:8443",
+  "data_dir": "/data",
+  "sync_interval": "30s",
+  "accounts": [
+    {
+      "name": "personal",
+      "addr": "greenmail:3143",
+      "security": "none",
+      "user": "sai",
+      "password_ref": "env:DEMO_IMAP_PASSWORD"
+    }
+  ]
+}
