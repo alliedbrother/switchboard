@@ -255,14 +255,14 @@ func TestJoinThreadMovesProvisionalThreads(t *testing.T) {
 	child := msg(1, "P", "Re: Plan", "child body", d)
 	child.MessageID = "G"
 	s.AddMessage(child)
-	if err := s.JoinThread("acct1", "P", "R", false); err != nil {
+	if err := s.JoinThread("acct1", "P", "R", false, "INBOX"); err != nil {
 		t.Fatal(err)
 	}
 	cs, _ := s.Conversations("", 10, 0)
 	if len(cs) != 1 {
 		t.Fatal(cs)
 	}
-	if k, _ := s.ThreadKeyFor("acct1", "G", false); k != "R" {
+	if k, _ := s.ThreadKeyFor("acct1", "G", false, "INBOX"); k != "R" {
 		t.Errorf("thread key = %q, want R", k)
 	}
 	if _, ok, _ := s.ConversationMessages(cs[0].ID); !ok {
@@ -392,7 +392,7 @@ func TestRebuildLeavesLiveThreadsAndToleratesACopyInAnotherFolder(t *testing.T) 
 	staged := msg(2, "P", "Re: Plan", "reply", d)
 	staged.MessageID, staged.Staged, staged.UIDValidity = "reply@x", true, 2
 	s.AddMessage(staged)
-	if err := s.JoinThread("acct1", "P", "T", true); err != nil {
+	if err := s.JoinThread("acct1", "P", "T", true, "INBOX"); err != nil {
 		t.Fatal(err)
 	}
 	cs, _ := s.Conversations("", 10, 0)
@@ -465,10 +465,10 @@ func TestVisibleThreadLookupIgnoresStagedRows(t *testing.T) {
 	staged := msg(1, "STAGEDKEY", "Re: x", "b", time.Now())
 	staged.MessageID, staged.Staged, staged.UIDValidity = "s@x", true, 2
 	s.AddMessage(staged)
-	if k, _ := s.ThreadKeyFor("acct1", "s@x", false); k != "" {
+	if k, _ := s.ThreadKeyFor("acct1", "s@x", false, "INBOX"); k != "" {
 		t.Errorf("a visible lookup found staged thread %q", k)
 	}
-	if k, _ := s.ThreadKeyFor("acct1", "s@x", true); k != "STAGEDKEY" {
+	if k, _ := s.ThreadKeyFor("acct1", "s@x", true, "INBOX"); k != "STAGEDKEY" {
 		t.Errorf("a rebuild lookup = %q, want its own staged thread", k)
 	}
 }
@@ -512,13 +512,53 @@ func TestStagedThreadMergeLeavesALiveThreadUnderTheSameKey(t *testing.T) {
 	staged := msg(2, "SHARED", "Re: Plan", "staged reply", time.Now())
 	staged.UIDValidity, staged.Staged, staged.MessageID = 2, true, "staged@x"
 	s.AddMessage(staged)
-	if err := s.JoinThread("acct1", "SHARED", "ROOT", true); err != nil {
+	if err := s.JoinThread("acct1", "SHARED", "ROOT", true, "INBOX"); err != nil {
 		t.Fatal(err)
 	}
-	if k, _ := s.ThreadKeyFor("acct1", live.MessageID, false); k != "SHARED" {
+	if k, _ := s.ThreadKeyFor("acct1", live.MessageID, false, "INBOX"); k != "SHARED" {
 		t.Errorf("the visible thread moved to %q during a staged merge", k)
 	}
-	if k, _ := s.ThreadKeyFor("acct1", "staged@x", true); k != "ROOT" {
+	if k, _ := s.ThreadKeyFor("acct1", "staged@x", true, "INBOX"); k != "ROOT" {
 		t.Errorf("the staged thread = %q, want ROOT", k)
+	}
+}
+
+// Intent (finding "uid-rebuild-isolation-and-dedup"): a rebuild of one folder never reads or rewrites the
+// abandoned staged rows of another folder, and staged mail does not touch live search ranking before commit.
+func TestRebuildStaysInsideItsFolderAndOutOfLiveSearch(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	live := msg(1, "LIVE", "Pelican plan", "pelican pelican", time.Now())
+	s.AddMessage(live)
+	// Folder Archive left staged mail behind from an abandoned rebuild.
+	left := msg(5, "LEFT", "Re: other", "pelican", time.Now())
+	left.Folder, left.UIDValidity, left.Staged, left.MessageID = "Archive", 7, true, "left@x"
+	s.AddMessage(left)
+
+	if k, _ := s.ThreadKeyFor("acct1", "left@x", true, "INBOX"); k != "" {
+		t.Errorf("an INBOX rebuild read Archive's staged thread %q", k)
+	}
+	if k, _ := s.ThreadKeyFor("acct1", "left@x", true, "Archive"); k != "LEFT" {
+		t.Errorf("Archive's own rebuild = %q, want LEFT", k)
+	}
+	if err := s.JoinThread("acct1", "LEFT", "ELSEWHERE", true, "INBOX"); err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := s.ThreadKeyFor("acct1", "left@x", true, "Archive"); k != "LEFT" {
+		t.Errorf("an INBOX rebuild rewrote Archive's staged thread to %q", k)
+	}
+
+	before, _ := s.Search("pelican", 10)
+	extra := msg(9, "X", "Pelican again", "pelican pelican pelican pelican", time.Now())
+	extra.UIDValidity, extra.Staged, extra.MessageID = 3, true, "x@x"
+	s.AddMessage(extra)
+	after, _ := s.Search("pelican", 10)
+	if len(before) != 1 || !reflect.DeepEqual(before, after) {
+		t.Errorf("staged mail changed live search before commit:\nbefore %+v\n after %+v", before, after)
+	}
+	if err := s.CommitRebuild("acct1", "INBOX", 3, 9); err != nil {
+		t.Fatal(err)
+	}
+	if hits, _ := s.Search("pelican", 10); len(hits) != 1 || hits[0].Conversation.Subject != "Pelican again" {
+		t.Errorf("committed rebuild is not searchable: %+v", hits)
 	}
 }

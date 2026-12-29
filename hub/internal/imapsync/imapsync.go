@@ -365,7 +365,7 @@ func firstTextPart(bs imap.BodyStructure) ([]int, *imap.BodyStructureSinglePart)
 func file(st *store.Store, m store.Message, refs []string) (bool, error) {
 	key := ""
 	for _, r := range refs {
-		k, err := st.ThreadKeyFor(m.Account, r, m.Staged)
+		k, err := st.ThreadKeyFor(m.Account, r, m.Staged, m.Folder)
 		if err != nil {
 			return false, err
 		}
@@ -390,7 +390,7 @@ func file(st *store.Store, m store.Message, refs []string) (bool, error) {
 	}
 	if m.MessageID != "" {
 		// Replies filed under this message's id before it arrived join its thread.
-		err = st.JoinThread(m.Account, m.MessageID, key, m.Staged)
+		err = st.JoinThread(m.Account, m.MessageID, key, m.Staged, m.Folder)
 	}
 	return ok, err
 }

@@ -60,7 +60,11 @@ CREATE INDEX IF NOT EXISTS messages_thread ON messages(account, thread_key);
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   subject, sender, body, tokenize='unicode61 remove_diacritics 2');
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+DROP TRIGGER IF EXISTS messages_ai;
+CREATE TRIGGER messages_ai AFTER INSERT ON messages WHEN new.live=1 BEGIN
+  INSERT INTO messages_fts(rowid, subject, sender, body) VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_publish AFTER UPDATE OF live ON messages WHEN old.live=0 AND new.live=1 BEGIN
   INSERT INTO messages_fts(rowid, subject, sender, body) VALUES (new.id, new.subject, new.from_name || ' ' || new.from_addr, new.body);
 END;
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
@@ -256,12 +260,12 @@ func addMessage(x execer, m Message) (bool, error) {
 }
 
 // ThreadKeyFor returns the thread of an already stored message-id, or "".
-// A staged (rebuilding) message looks among staged mail first, so a rebuild keeps its own threads.
-func (s *Store) ThreadKeyFor(account, messageID string, staged bool) (string, error) {
+// A visible lookup sees only live mail. A rebuild of `folder` also sees that folder's own staged mail,
+// preferring it, and never another folder's leftovers.
+func (s *Store) ThreadKeyFor(account, messageID string, staged bool, folder string) (string, error) {
 	var k string
-	// Visible lookups never see unfinished rebuild rows; a rebuild looks at its own rows first.
-	err := s.db.QueryRow(`SELECT thread_key FROM messages WHERE account=? AND message_id=? AND (live=1 OR ?=0)
-	 ORDER BY live = ? DESC LIMIT 1`, account, messageID, liveFlag(staged), liveFlag(staged)).Scan(&k)
+	err := s.db.QueryRow(`SELECT thread_key FROM messages WHERE account=? AND message_id=? AND (live=1 OR (?=1 AND folder=?))
+	 ORDER BY live ASC LIMIT 1`, account, messageID, liveFlag(!staged), folder).Scan(&k)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -271,13 +275,19 @@ func (s *Store) ThreadKeyFor(account, messageID string, staged bool) (string, er
 // JoinThread moves every message filed under thread key `from` into `to`.
 // A reply that arrives before its ancestors is filed under a provisional key;
 // once the ancestor shows the real root, the provisional thread merges here.
-// Staged mail joins only staged mail, so an unfinished rebuild never changes threads people can see.
-func (s *Store) JoinThread(account, from, to string, staged bool) error {
+// A rebuild of `folder` merges only that folder's staged mail, so an unfinished rebuild never changes
+// threads people can see or another folder's leftovers.
+func (s *Store) JoinThread(account, from, to string, staged bool, folder string) error {
 	if from == to || from == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`UPDATE messages SET thread_key=?, conv_id=? WHERE account=? AND thread_key=? AND live=?`,
-		to, convID(account, to), account, from, liveFlag(staged))
+	if staged {
+		_, err := s.db.Exec(`UPDATE messages SET thread_key=?, conv_id=? WHERE account=? AND thread_key=? AND live=0 AND folder=?`,
+			to, convID(account, to), account, from, folder)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE messages SET thread_key=?, conv_id=? WHERE account=? AND thread_key=? AND live=1`,
+		to, convID(account, to), account, from)
 	return err
 }
 
