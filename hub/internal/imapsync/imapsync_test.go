@@ -634,8 +634,8 @@ func TestOversizedMetadataIsBoundedAndLaterMailStillSyncs(t *testing.T) {
 	if hits, _ := st.Search("ibis", 10); len(hits) != 0 {
 		t.Error("the oversized message was stored")
 	}
-	if got := sent.Load(); got > 3<<20 {
-		t.Errorf("server sent %d bytes; the 2 MiB field was read", got)
+	if got := sent.Load(); got > 3<<19 {
+		t.Errorf("server sent %d bytes; the 2 MiB field was read in full", got)
 	}
 	if _, last, _ := st.SyncPosition(acctID, "INBOX"); last != 2 {
 		t.Errorf("cursor at %d, want 2 (past the skipped message)", last)
