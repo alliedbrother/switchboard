@@ -13,7 +13,7 @@ SMTP=$(hostport greenmail 3025); IMAP=$(hostport greenmail 3143); DOCKER_HUB="ht
 wait_for "GreenMail" nc -z "${SMTP%:*}" "${SMTP#*:}"
 python3 deploy/seed_mail.py "${SMTP%:*}" "${SMTP#*:}"
 python3 deploy/observe_mail.py "${IMAP%:*}" "${IMAP#*:}" > "$OUT/mailbox-before.txt"
-grep -q '^count 6$' "$OUT/mailbox-before.txt" || { echo "FAIL: the seeded mailbox does not hold 6 messages:" >&2; cat "$OUT/mailbox-before.txt" >&2; exit 1; }
+grep -q '^count 8$' "$OUT/mailbox-before.txt" || { echo "FAIL: the seeded mailbox does not hold 8 messages:" >&2; cat "$OUT/mailbox-before.txt" >&2; exit 1; }
 
 (cd hub && CGO_ENABLED=0 go build -o "$WORK/hub" ./cmd/switchboard-hub)
 NPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
@@ -60,7 +60,7 @@ if subject not in h["conversation"]["subject"]: sys.exit("FAIL %s: hit is %r, wa
 if "[" + word + "]" not in h["snippet"]: sys.exit("FAIL %s: snippet %r does not mark %s" % (path, h["snippet"], word))
 PY
 }
-for name in "conversations:/v1/conversations:4" "search-quokka:/v1/search?q=quokka:1" "search-saturday:/v1/search?q=Saturday:1"; do
+for name in "conversations:/v1/conversations:6" "search-quokka:/v1/search?q=quokka:1" "search-saturday:/v1/search?q=Saturday:1" "search-pelican:/v1/search?q=pelican:1" "search-heron:/v1/search?q=heron:1"; do
   f=${name%%:*}; rest=${name#*:}; path=${rest%:*}; want=${rest##*:}
   curl -fs -H "Authorization: Bearer $DT" "$DOCKER_HUB$path" > "$OUT/docker-$f.raw.json"
   curl -fs -H "Authorization: Bearer $NT" "$NATIVE_HUB$path" > "$OUT/native-$f.raw.json"
@@ -74,8 +74,11 @@ done
 for side in docker native; do
   expect_hit "$OUT/$side-search-quokka.raw.json" quokka "meetup on Saturday"
   expect_hit "$OUT/$side-search-saturday.raw.json" Saturday "meetup on Saturday"
+  # The large mail is found by its text part, and the mail after it was not lost.
+  expect_hit "$OUT/$side-search-pelican.raw.json" pelican "Photos from the harbour"
+  expect_hit "$OUT/$side-search-heron.raw.json" heron "After the photos"
 done
-echo "same: both words find their one expected conversation, with a marked snippet, on both hubs"
+echo "same: each word finds its one expected conversation, with a marked snippet, on both hubs (large attachment and the mail after it included)"
 
 # At the boundary: no token is refused, and a query of only punctuation is a bad request, on both hubs.
 for pair in "Docker:$DOCKER_HUB" "native:$NATIVE_HUB"; do
@@ -93,9 +96,11 @@ echo "same: both hubs refuse a missing token (401) and a punctuation-only query 
 for pair in "$DOCKER_HUB:$DT" "$NATIVE_HUB:$NT"; do
   base=${pair%:*}; tok=${pair##*:}
   ids=$(curl -fs -H "Authorization: Bearer $tok" "$base/v1/conversations" | python3 -c 'import sys,json;print(" ".join(c["id"] for c in json.load(sys.stdin)["conversations"]))')
-  hit=$(curl -fs -H "Authorization: Bearer $tok" "$base/v1/search?q=quokka" | python3 -c 'import sys,json;print(json.load(sys.stdin)["results"][0]["conversation"]["id"])')
-  case " $ids " in *" $hit "*) ;; *) echo "FAIL: search hit $hit is not in the conversation list of $base" >&2; exit 1;; esac
-  curl -fs -H "Authorization: Bearer $tok" "$base/v1/conversations/$hit/messages" >/dev/null || { echo "FAIL: thread $hit does not open on $base" >&2; exit 1; }
+  for word in quokka Saturday pelican heron; do
+    hit=$(curl -fs -H "Authorization: Bearer $tok" "$base/v1/search?q=$word" | python3 -c 'import sys,json;print(json.load(sys.stdin)["results"][0]["conversation"]["id"])')
+    case " $ids " in *" $hit "*) ;; *) echo "FAIL: the $word hit $hit is not in the conversation list of $base" >&2; exit 1;; esac
+    curl -fs -H "Authorization: Bearer $tok" "$base/v1/conversations/$hit/messages" >/dev/null || { echo "FAIL: the $word thread $hit does not open on $base" >&2; exit 1; }
+  done
 done
 echo "same: search hits name listed conversations whose threads open"
 
@@ -111,9 +116,21 @@ echo "$out" > "$OUT/docker-wrong-password.txt"
 grep -q "login rejected" "$OUT/docker-wrong-password.txt" || { echo "FAIL wrong password: output does not say the login was rejected:" >&2; cat "$OUT/docker-wrong-password.txt" >&2; exit 1; }
 echo "same: Docker hub reports a wrong mail password as a rejected login"
 
+# A container started without the mail password refuses to start, and says which variable is missing. It
+# runs in the same run-owned project with its own data directory.
+if out=$(dc run --rm -T --entrypoint sh hub -c '
+  unset DEMO_IMAP_PASSWORD; mkdir -p /tmp/w && switchboard-hub keygen -out /tmp/w/master.key &&
+  sed "s#\"/data\"#\"/tmp/w\"#; s#/data/master.key#/tmp/w/master.key#" /etc/switchboard/hub.json > /tmp/w.json &&
+  switchboard-hub serve -config /tmp/w.json' 2>&1); then
+  echo "FAIL missing credential: the container started without the mail password" >&2; exit 1
+fi
+echo "$out" > "$OUT/docker-missing-credential.txt"
+grep -q "DEMO_IMAP_PASSWORD is not set" "$OUT/docker-missing-credential.txt" || { echo "FAIL missing credential: the container did not name the unset variable:" >&2; cat "$OUT/docker-missing-credential.txt" >&2; exit 1; }
+echo "same: a container without the mail password names the unset variable"
+
 # Both hubs only read: the GreenMail mailbox is exactly as it was before either of them synced.
 python3 deploy/observe_mail.py "${IMAP%:*}" "${IMAP#*:}" > "$OUT/mailbox-after.txt"
 diff "$OUT/mailbox-before.txt" "$OUT/mailbox-after.txt" || { echo "FAIL: the mailbox changed while the hubs read it" >&2; exit 1; }
 ! grep -q 'Seen' "$OUT/mailbox-after.txt" || { echo "FAIL: a hub marked mail as read" >&2; exit 1; }
-echo "same: the mailbox is unchanged after both hubs read it (6 messages, none marked read)"
+echo "same: the mailbox is unchanged after both hubs read it (8 messages, none marked read)"
 
