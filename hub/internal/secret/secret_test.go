@@ -3,10 +3,12 @@ package secret
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -155,6 +157,40 @@ func TestResolveRejectsBadReferences(t *testing.T) {
 	for _, ref := range []string{"", "plain-password", "env:", "keychain:onlyservice", "other:x"} {
 		if _, err := (Resolver{AllowPlaintext: true}).Resolve(ref); err == nil {
 			t.Errorf("%q should fail", ref)
+		}
+	}
+}
+
+// Intent (finding "independently running commands can lose vault entries"): the CLI and a running hub
+// open the same vault as separate handles; entries written by both at once must all survive.
+func TestTwoHandlesWritingTheSameVaultLoseNothing(t *testing.T) {
+	dir := t.TempDir()
+	key := bytes.Repeat([]byte{7}, 32)
+	path := filepath.Join(dir, "secrets.enc")
+	var wg sync.WaitGroup
+	const each = 25
+	for h := 0; h < 2; h++ {
+		v, err := OpenVault(path, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(h int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				if err := v.Set(fmt.Sprintf("h%d-%d", h, i), "value"); err != nil {
+					t.Error(err)
+				}
+			}
+		}(h)
+	}
+	wg.Wait()
+	v, _ := OpenVault(path, key)
+	for h := 0; h < 2; h++ {
+		for i := 0; i < each; i++ {
+			if _, ok, _ := v.Get(fmt.Sprintf("h%d-%d", h, i)); !ok {
+				t.Errorf("entry h%d-%d was lost", h, i)
+			}
 		}
 	}
 }

@@ -243,7 +243,7 @@ func fetchBodies(c *imapclient.Client, uids []imap.UID) ([]*imapclient.FetchMess
 func file(st *store.Store, m store.Message, refs []string) (bool, error) {
 	key := ""
 	for _, r := range refs {
-		k, err := st.ThreadKeyFor(m.Account, r)
+		k, err := st.ThreadKeyFor(m.Account, r, m.Staged)
 		if err != nil {
 			return false, err
 		}
@@ -268,7 +268,7 @@ func file(st *store.Store, m store.Message, refs []string) (bool, error) {
 	}
 	if m.MessageID != "" {
 		// Replies filed under this message's id before it arrived join its thread.
-		err = st.JoinThread(m.Account, m.MessageID, key)
+		err = st.JoinThread(m.Account, m.MessageID, key, m.Staged)
 	}
 	return ok, err
 }

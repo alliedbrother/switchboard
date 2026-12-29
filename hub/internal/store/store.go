@@ -206,11 +206,12 @@ func (s *Store) AddMessage(m Message) (bool, error) {
 	if m.Staged {
 		live = 0
 	}
+	// A sync still running when its account is removed must not put the mail back.
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
 	 (account, folder, uidvalidity, uid, live, message_id, thread_key, conv_id, subject, from_name, from_addr, sent_at, body)
-	 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	 SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?)`,
 		m.Account, m.Folder, m.UIDValidity, m.UID, live, m.MessageID, m.ThreadKey, convID(m.Account, m.ThreadKey),
-		m.Subject, m.FromName, m.FromAddr, m.SentAt.Unix(), m.Body)
+		m.Subject, m.FromName, m.FromAddr, m.SentAt.Unix(), m.Body, m.Account)
 	if err != nil {
 		return false, err
 	}
@@ -219,9 +220,11 @@ func (s *Store) AddMessage(m Message) (bool, error) {
 }
 
 // ThreadKeyFor returns the thread of an already stored message-id, or "".
-func (s *Store) ThreadKeyFor(account, messageID string) (string, error) {
+// A staged (rebuilding) message looks among staged mail first, so a rebuild keeps its own threads.
+func (s *Store) ThreadKeyFor(account, messageID string, staged bool) (string, error) {
 	var k string
-	err := s.db.QueryRow(`SELECT thread_key FROM messages WHERE account=? AND message_id=? LIMIT 1`, account, messageID).Scan(&k)
+	err := s.db.QueryRow(`SELECT thread_key FROM messages WHERE account=? AND message_id=? ORDER BY live = ? DESC LIMIT 1`,
+		account, messageID, liveFlag(staged)).Scan(&k)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -231,12 +234,21 @@ func (s *Store) ThreadKeyFor(account, messageID string) (string, error) {
 // JoinThread moves every message filed under thread key `from` into `to`.
 // A reply that arrives before its ancestors is filed under a provisional key;
 // once the ancestor shows the real root, the provisional thread merges here.
-func (s *Store) JoinThread(account, from, to string) error {
+// Staged mail joins only staged mail, so an unfinished rebuild never changes threads people can see.
+func (s *Store) JoinThread(account, from, to string, staged bool) error {
 	if from == to || from == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`UPDATE messages SET thread_key=?, conv_id=? WHERE account=? AND thread_key=?`, to, convID(account, to), account, from)
+	_, err := s.db.Exec(`UPDATE messages SET thread_key=?, conv_id=? WHERE account=? AND thread_key=? AND live=?`,
+		to, convID(account, to), account, from, liveFlag(staged))
 	return err
+}
+
+func liveFlag(staged bool) int {
+	if staged {
+		return 0
+	}
+	return 1
 }
 
 // SyncPosition returns the stored UID validity and highest UID for a folder.
@@ -270,6 +282,12 @@ func (s *Store) CommitRebuild(account, folder string, validity, lastUID uint32) 
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=1`, account, folder); err != nil {
+		return err
+	}
+	// A staged copy of a message that another folder already holds live would collide with it, which
+	// would fail every later rebuild of this folder; the other folder keeps the one stored copy.
+	if _, err := tx.Exec(`DELETE FROM messages WHERE account=? AND folder=? AND live=0 AND message_id != ''
+	 AND message_id IN (SELECT message_id FROM messages WHERE account=? AND live=1)`, account, folder, account); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE messages SET live=1 WHERE account=? AND folder=? AND live=0`, account, folder); err != nil {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // Vault is an AES-256-GCM encrypted file of named secrets. The 32-byte master
@@ -110,6 +111,17 @@ func (v *Vault) Delete(name string) error {
 func (v *Vault) update(f func(map[string]string)) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	// The CLI and a running hub are separate processes; without this lock one's read-modify-write
+	// could overwrite the other's entry.
+	lock, err := os.OpenFile(v.path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	m, err := v.load()
 	if err != nil {
 		return err

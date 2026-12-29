@@ -22,6 +22,18 @@ func open(t *testing.T) *Store {
 	return s
 }
 
+// withAccounts opens a store holding empty accounts with these ids; mail is stored only for known accounts.
+func withAccounts(t *testing.T, ids ...string) *Store {
+	t.Helper()
+	s := open(t)
+	for _, id := range ids {
+		if err := s.AddAccount(Account{ID: id, Name: id, Kind: "imap", Addr: id + ":993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
 func msg(uid uint32, thread, subject, body string, at time.Time) Message {
 	return Message{Account: "acct1", Folder: "INBOX", UIDValidity: 1, UID: uid, MessageID: thread + "-" + subject,
 		ThreadKey: thread, Subject: subject, FromName: "Priya Raman", FromAddr: "priya@example.net", SentAt: at, Body: body}
@@ -92,7 +104,7 @@ func TestSearchSnippetComesFromTheMatchingColumn(t *testing.T) {
 }
 
 func TestSearchLimitCountsConversationsNotMessages(t *testing.T) {
-	s := open(t)
+	s := withAccounts(t, "acct1")
 	d := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	// A thread of 6 matching messages must not push 2 other matching conversations out of a limit of 3.
 	for i := 0; i < 6; i++ {
@@ -141,7 +153,7 @@ func (s *Store) ftsRows(t *testing.T) int {
 }
 
 func TestDuplicateMessageIsStoredAndIndexedOnce(t *testing.T) {
-	s := open(t)
+	s := withAccounts(t, "acct1")
 	m := msg(1, "t1", "Hi", "body", time.Now())
 	if ok, _ := s.AddMessage(m); !ok {
 		t.Fatal("first add should store")
@@ -155,7 +167,7 @@ func TestDuplicateMessageIsStoredAndIndexedOnce(t *testing.T) {
 }
 
 func TestSameMessageInAnotherFolderIsNotStoredTwice(t *testing.T) {
-	s := open(t)
+	s := withAccounts(t, "acct1", "acct2")
 	inbox := msg(1, "t1", "Hi", "body", time.Now())
 	archive := inbox
 	archive.Folder, archive.UID = "Archive", 7
@@ -238,19 +250,19 @@ func TestRebuildKeepsOldMailUntilCommitted(t *testing.T) {
 }
 
 func TestJoinThreadMovesProvisionalThreads(t *testing.T) {
-	s := open(t)
+	s := withAccounts(t, "acct1")
 	d := time.Now()
 	child := msg(1, "P", "Re: Plan", "child body", d)
 	child.MessageID = "G"
 	s.AddMessage(child)
-	if err := s.JoinThread("acct1", "P", "R"); err != nil {
+	if err := s.JoinThread("acct1", "P", "R", false); err != nil {
 		t.Fatal(err)
 	}
 	cs, _ := s.Conversations("", 10, 0)
 	if len(cs) != 1 {
 		t.Fatal(cs)
 	}
-	if k, _ := s.ThreadKeyFor("acct1", "G"); k != "R" {
+	if k, _ := s.ThreadKeyFor("acct1", "G", false); k != "R" {
 		t.Errorf("thread key = %q, want R", k)
 	}
 	if _, ok, _ := s.ConversationMessages(cs[0].ID); !ok {
@@ -259,7 +271,7 @@ func TestJoinThreadMovesProvisionalThreads(t *testing.T) {
 }
 
 func TestParticipantNamesStayIntactWithCommas(t *testing.T) {
-	s := open(t)
+	s := withAccounts(t, "acct1")
 	d := time.Now()
 	a := msg(1, "t", "Hi", "x", d)
 	a.FromName, a.MessageID = "Raman, Priya", "m1"
@@ -340,5 +352,60 @@ func TestFailedDeviceInsertDoesNotSpendTheCode(t *testing.T) {
 	s.db.Exec(`CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)`)
 	if _, err := s.Redeem(code, "d", now); err != nil {
 		t.Errorf("code was spent by the failed attempt: %v", err)
+	}
+}
+
+// Intent (finding "account removal leaves mail searchable"): removing a mailbox removes its mail from
+// search at once, and a sync still running for it cannot put mail back.
+func TestRemovedAccountsMailLeavesSearchAndCannotComeBack(t *testing.T) {
+	s := seeded(t)
+	if hits, _ := s.Search("quokka", 10); len(hits) != 1 {
+		t.Fatalf("setup: %d hits", len(hits))
+	}
+	if err := s.DeleteAccount("acct1"); err != nil {
+		t.Fatal(err)
+	}
+	if hits, _ := s.Search("quokka", 10); len(hits) != 0 || s.ftsRows(t) != 0 {
+		t.Errorf("after removal: %d hits, %d fts rows", len(hits), s.ftsRows(t))
+	}
+	late := msg(9, "t9", "Late arrival", "quokka again", time.Now())
+	if ok, err := s.AddMessage(late); ok || err != nil {
+		t.Errorf("a removed account's late message: stored=%v err=%v", ok, err)
+	}
+	if hits, _ := s.Search("quokka", 10); len(hits) != 0 {
+		t.Error("late message became searchable")
+	}
+}
+
+// Intent (finding "multi-folder rebuild"): an unfinished rebuild leaves visible threads alone, and
+// finishing one does not collide with a copy of the same message that another folder holds.
+func TestRebuildLeavesLiveThreadsAndToleratesACopyInAnotherFolder(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	d := time.Now()
+	live := msg(1, "T", "Plan", "root", d)
+	live.MessageID, live.Folder = "root@x", "Archive"
+	s.AddMessage(live)
+
+	if err := s.BeginRebuild("acct1", "INBOX"); err != nil {
+		t.Fatal(err)
+	}
+	staged := msg(2, "P", "Re: Plan", "reply", d)
+	staged.MessageID, staged.Staged, staged.UIDValidity = "reply@x", true, 2
+	s.AddMessage(staged)
+	if err := s.JoinThread("acct1", "P", "T", true); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := s.Conversations("", 10, 0)
+	if len(cs) != 1 || cs[0].Count != 1 {
+		t.Fatalf("visible threads changed before the rebuild finished: %+v", cs)
+	}
+	dupe := live
+	dupe.Folder, dupe.Staged, dupe.UID, dupe.UIDValidity = "INBOX", true, 1, 2
+	s.AddMessage(dupe) // the rebuilt INBOX holds root@x, which Archive already holds live
+	if err := s.CommitRebuild("acct1", "INBOX", 2, 2); err != nil {
+		t.Fatalf("commit collided with another copy: %v", err)
+	}
+	if n, _ := s.MessageCount(); n != 2 {
+		t.Errorf("count = %d after commit, want root and reply once each", n)
 	}
 }
