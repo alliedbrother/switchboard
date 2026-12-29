@@ -74,7 +74,7 @@ func run() error {
 	}
 	json.NewEncoder(os.Stdout).Encode(map[string]string{
 		"hub_url": hubURL, "pairing_code": code, "pairing_link": link, "pairing_qr_png": qr,
-		"imap_addr": mail.Addr, "imap_user": mailsim.User, "imap_password": mailsim.Password,
+		"admin_token": app.AdminToken, "imap_addr": mail.Addr, "imap_user": mailsim.User, "imap_password": mailsim.Password,
 	})
 	io.Copy(io.Discard, os.Stdin)
 	return nil

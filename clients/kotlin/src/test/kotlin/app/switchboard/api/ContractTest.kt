@@ -14,6 +14,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -62,7 +63,7 @@ class JourneyTest {
         val b = HttpRequest.newBuilder(URI.create(hub + path + qs))
             .method(op.method, if (body == null) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofString(body))
         if (body != null) b.header("Content-Type", "application/json")
-        if (op.auth != Auth.NONE && token != null) b.header("Authorization", "Bearer $token")
+        if (token != null) b.header("Authorization", "Bearer $token")
         return http.send(b.build(), HttpResponse.BodyHandlers.ofString())
     }
 
@@ -85,14 +86,51 @@ class JourneyTest {
             val token = strict.decodeFromString<PairResponse>(paired.body()).token
             assertTrue(token.isNotEmpty())
 
-            // Device operations refuse a missing credential; admin operations refuse a device credential.
-            for (op in listOf(Operations.listAccounts, Operations.listConversations, Operations.search, Operations.sync)) {
-                assertEquals(401, call(op, null, query = mapOf("q" to "x")).statusCode(), "${op.id} without a token")
+            val admin = field("admin_token")
+
+            // The credential each operation takes, written out here independently of the generated table.
+            val expected = mapOf(
+                "healthz" to Auth.NONE, "pair" to Auth.NONE,
+                "createPairingCode" to Auth.ADMIN, "listDevices" to Auth.ADMIN, "revokeDevice" to Auth.ADMIN,
+                "revokeCurrentDevice" to Auth.DEVICE, "listAccounts" to Auth.DEVICE, "addAccount" to Auth.DEVICE,
+                "removeAccount" to Auth.DEVICE, "listConversations" to Auth.DEVICE, "listMessages" to Auth.DEVICE,
+                "search" to Auth.DEVICE, "sync" to Auth.DEVICE,
+            )
+            assertEquals(expected.keys, Operations.all.map { it.id }.toSet(), "the table lists exactly the documented operations")
+            for (op in Operations.all) assertEquals(expected.getValue(op.id), op.auth, "${op.id} credential class")
+
+            // A request carries the credential of its class: the device token for DEVICE, the admin token for ADMIN.
+            fun tokenFor(op: Operation, device: String): String? = when (expected.getValue(op.id)) {
+                Auth.NONE -> null
+                Auth.DEVICE -> device
+                Auth.ADMIN -> admin
             }
-            for (op in listOf(Operations.listDevices, Operations.createPairingCode)) {
-                assertEquals(op.auth, Auth.ADMIN)
-                assertEquals(401, call(op, token).statusCode(), "${op.id} with a device token")
+            fun wrongTokensFor(op: Operation, device: String): List<String?> = when (expected.getValue(op.id)) {
+                Auth.NONE -> emptyList()
+                Auth.DEVICE -> listOf(null, admin, "not-a-token")
+                Auth.ADMIN -> listOf(null, device, "not-a-token")
             }
+
+            // Every protected operation refuses every credential of another class (the path id is a stand-in
+            // for operations that name one: the refusal comes before the route looks anything up).
+            for (op in Operations.all) for (wrong in wrongTokensFor(op, token)) {
+                assertEquals(401, call(op, wrong, pathId = "1", query = mapOf("q" to "x")).statusCode(), "${op.id} with ${wrong ?: "no token"}")
+            }
+
+            // Admin operations succeed with the admin token.
+            val code = call(Operations.createPairingCode, tokenFor(Operations.createPairingCode, token))
+            assertEquals(Operations.createPairingCode.success, code.statusCode(), code.body())
+            val secondCode = strict.parseToJsonElement(code.body()).jsonObject.getValue("code").jsonPrimitive.content
+            val second = call(Operations.pair, null, body = strict.encodeToString(PairRequest(secondCode, "Second device")))
+            assertEquals(Operations.pair.success, second.statusCode())
+            val secondToken = strict.decodeFromString<PairResponse>(second.body()).token
+            val devices = call(Operations.listDevices, tokenFor(Operations.listDevices, token))
+            assertEquals(Operations.listDevices.success, devices.statusCode())
+            val secondId = strict.parseToJsonElement(devices.body()).jsonObject.getValue("devices").jsonArray
+                .map { it.jsonObject }.single { it.getValue("name").jsonPrimitive.content == "Second device" }
+                .getValue("id").jsonPrimitive.content
+            assertEquals(Operations.revokeDevice.success, call(Operations.revokeDevice, tokenFor(Operations.revokeDevice, token), pathId = secondId).statusCode())
+            assertEquals(401, call(Operations.listAccounts, secondToken).statusCode(), "a device revoked by the admin")
 
             val add = call(Operations.addAccount, token, body = strict.encodeToString(AddAccountRequest(
                 name = "Kotlin mailbox", addr = field("imap_addr"), security = "none", user = field("imap_user"), password = field("imap_password"))))

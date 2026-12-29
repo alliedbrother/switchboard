@@ -137,4 +137,6 @@ object Operations {
     val listMessages = Operation("listMessages", "GET", "/v1/conversations/{id}/messages", Auth.DEVICE, 200)
     val search = Operation("search", "GET", "/v1/search", Auth.DEVICE, 200)
     val sync = Operation("sync", "POST", "/v1/sync", Auth.DEVICE, 200)
+
+    val all = listOf(healthz, createPairingCode, pair, listDevices, revokeDevice, revokeCurrentDevice, listAccounts, addAccount, removeAccount, listConversations, listMessages, search, sync)
 }

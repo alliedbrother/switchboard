@@ -236,7 +236,14 @@ func Kotlin(sp *Spec) string {
 	for _, o := range sp.Ops {
 		fmt.Fprintf(&b, "    val %s = Operation(%q, %q, %q, Auth.%s, %d)\n", o.ID, o.ID, o.Method, o.Path, strings.ToUpper(o.Auth), o.Success)
 	}
-	b.WriteString("}\n")
+	b.WriteString("\n    val all = listOf(")
+	for i, o := range sp.Ops {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(o.ID)
+	}
+	b.WriteString(")\n}\n")
 	return b.String()
 }
 
