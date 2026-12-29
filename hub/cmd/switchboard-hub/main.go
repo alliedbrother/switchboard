@@ -116,6 +116,13 @@ func run(cmd string, args []string) error {
 			return fmt.Errorf("%s needs a FILE", cmd)
 		}
 		pass := os.Getenv("SWITCHBOARD_EXPORT_PASSPHRASE")
+		// A running hub's sync, add and removal hold the same lock, so the archive and the restore see
+		// one state.
+		unlock, err := app.Hub.Lock()
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		if cmd == "export" {
 			data, err := portable.Export(app.Store, app.Vault, pass)
 			if err != nil {

@@ -3,6 +3,7 @@ package portable
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -158,5 +159,128 @@ func TestFailedImportLeavesTheHubAsItWas(t *testing.T) {
 		if val, ok, _ := dv.Get("existing"); !ok || val != "value" {
 			t.Errorf("%s: existing vault entry lost", name)
 		}
+	}
+}
+
+// Intent (finding "archive-consistent-restore"): an archive with an unused password, mail-less folder
+// membership, a stray sync position or an account the hub already has is refused before anything is written.
+func TestImportRefusesInconsistentOrConflictingArchives(t *testing.T) {
+	msg := store.Message{Account: "a1", Folder: "INBOX", UIDValidity: 1, UID: 1, MessageID: "m@x", ThreadKey: "t", Subject: "s", SentAt: time.Unix(1, 0)}
+	base := func() archive {
+		return archive{Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{"imap-a1": "pw"}, Messages: []store.Message{msg}}
+	}
+	unused := base()
+	unused.AccountSecrets["stray"] = "pw2"
+	orphanRef := base()
+	orphanRef.Refs = []store.FolderRef{{Account: "a1", MessageID: "other@x", Folder: "Archive", UIDValidity: 1, UID: 2}}
+	orphanCursor := base()
+	orphanCursor.SyncState = []store.SyncState{{Account: "zz", Folder: "INBOX", UIDValidity: 1, LastUID: 1}}
+	twice := base()
+	twice.Accounts = append(twice.Accounts, goodAccount())
+	for name, a := range map[string]archive{"unreferenced password": unused, "membership of absent mail": orphanRef, "cursor of an unlisted account": orphanCursor, "account listed twice": twice} {
+		_, dst, dv := newHub(t)
+		data, _ := seal(a, "a long passphrase")
+		if _, err := Import(data, "a long passphrase", dst, dv); err == nil {
+			t.Errorf("%s: import succeeded", name)
+		}
+		if _, ok, _ := dv.Get("stray"); ok {
+			t.Errorf("%s: stray password written", name)
+		}
+		if n, _ := dst.MessageCount(); n != 0 {
+			t.Errorf("%s: mail written", name)
+		}
+	}
+
+	// The destination already has "box" with its own password: the import must leave both untouched.
+	_, dst, dv := newHub(t)
+	if err := dst.AddAccount(store.Account{ID: "mine", Name: "box", Kind: "imap", Addr: "x:993", Security: "tls", User: "me", Folders: []string{"INBOX"}, SecretName: "vault:imap-mine"}); err != nil {
+		t.Fatal(err)
+	}
+	dv.Set("imap-mine", "mine")
+	dv.Set("imap-a1", "operator")
+	data, _ := seal(base(), "a long passphrase")
+	if _, err := Import(data, "a long passphrase", dst, dv); err == nil {
+		t.Fatal("import over an existing account name succeeded")
+	}
+	if v, _, _ := dv.Get("imap-a1"); v != "operator" {
+		t.Errorf("existing secret overwritten: %q", v)
+	}
+	if v, _, _ := dv.Get("imap-mine"); v != "mine" {
+		t.Errorf("destination secret changed: %q", v)
+	}
+}
+
+// brokenDelete takes the database away once the passwords are written, so the database step fails, and
+// refuses to delete them again.
+type brokenDelete struct {
+	secret.Store
+	st *store.Store
+}
+
+func (b brokenDelete) SetMany(m map[string]string) error {
+	if err := b.Store.SetMany(m); err != nil {
+		return err
+	}
+	return b.st.Close()
+}
+
+func (brokenDelete) Delete(string) error { return errDelete }
+
+var errDelete = errors.New("keychain refused the delete")
+
+// Intent (finding "archive-consistent-restore"): when the database step fails and a password cannot be
+// put back, the import says so rather than reporting only the first error.
+func TestImportReportsAFailedRollback(t *testing.T) {
+	m := store.Message{Account: "a1", Folder: "INBOX", UIDValidity: 1, UID: 1, MessageID: "m@x", ThreadKey: "t", Subject: "s", SentAt: time.Unix(1, 0)}
+	a := archive{Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{"imap-a1": "pw"}, Messages: []store.Message{m}}
+	_, dst, dv := newHub(t)
+	data, _ := seal(a, "a long passphrase")
+	_, err := Import(data, "a long passphrase", dst, brokenDelete{dv, dst})
+	if err == nil || !strings.Contains(err.Error(), errDelete.Error()) {
+		t.Fatalf("err = %v, want it to carry the failed rollback", err)
+	}
+}
+
+// Intent (finding "archive-consistent-restore"): a hub imported from an archive resumes from its saved
+// cursor after reopening: nothing is fetched or stored twice.
+func TestImportedHubResumesFromItsCursorAfterReopen(t *testing.T) {
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	src, srcStore, srcVault := newHub(t)
+	if _, err := src.AddAccount(context.Background(), hub.AddAccountRequest{Name: "personal", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := Export(srcStore, srcVault, "a long passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hub.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret.GenerateMasterKey(filepath.Join(dir, "k"))
+	key, _ := secret.LoadMasterKey(filepath.Join(dir, "k"))
+	v, _ := secret.OpenVault(filepath.Join(dir, "v.enc"), key)
+	if _, err := Import(data, "a long passphrase", st, v); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	states, _ := st.SyncStates()
+	if len(states) == 0 || states[0].LastUID == 0 {
+		t.Fatalf("saved cursor lost after reopen: %+v", states)
+	}
+	h := &hub.Hub{Store: st, Vault: v, Resolver: secret.Resolver{Vault: v}}
+	if err := h.SyncAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := st.MessageCount(); n != 6 {
+		t.Errorf("messages after reopen and sync = %d, want 6", n)
 	}
 }

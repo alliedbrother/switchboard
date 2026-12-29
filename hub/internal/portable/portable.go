@@ -135,6 +135,12 @@ func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, 
 		return Counts{}, errors.New("the export holds account passwords; configure master_key_file on this hub first")
 	}
 	sn := store.Snapshot{Messages: a.Messages, Refs: a.Refs, Sync: a.SyncState}
+	ids := map[string]bool{}
+	referenced := map[string]bool{}
+	existing, err := st.Accounts()
+	if err != nil {
+		return Counts{}, err
+	}
 	for _, ac := range a.Accounts {
 		name, ok := strings.CutPrefix(ac.SecretName, "vault:")
 		if !ok {
@@ -143,16 +149,42 @@ func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, 
 		if _, ok := a.AccountSecrets[name]; !ok {
 			return Counts{}, fmt.Errorf("the export has no password for account %q", ac.Name)
 		}
+		for _, e := range existing {
+			if e.ID == ac.ID || e.Name == ac.Name {
+				return Counts{}, fmt.Errorf("this hub already has an account named %q or with the same login; import into a hub without it", ac.Name)
+			}
+		}
+		if ids[ac.ID] {
+			return Counts{}, fmt.Errorf("the export lists account %q twice", ac.Name)
+		}
+		ids[ac.ID], referenced[name] = true, true
 		sn.Accounts = append(sn.Accounts, store.Account{ID: ac.ID, Name: ac.Name, Kind: ac.Kind, Addr: ac.Addr, Security: ac.Security,
 			User: ac.User, Folders: ac.Folders, SecretName: ac.SecretName})
 	}
+	for name := range a.AccountSecrets {
+		if !referenced[name] {
+			return Counts{}, fmt.Errorf("the export holds a password (%q) that no account uses", name)
+		}
+	}
+	held := map[string]bool{} // account + message-id of every message the archive carries
 	for _, m := range a.Messages {
-		if !hasAccount(sn.Accounts, m.Account) {
-			return Counts{}, fmt.Errorf("the export holds mail for an account it does not list")
+		if !ids[m.Account] {
+			return Counts{}, errors.New("the export holds mail for an account it does not list")
+		}
+		held[m.Account+"\x00"+m.MessageID] = true
+	}
+	for _, r := range a.Refs {
+		if !ids[r.Account] || !held[r.Account+"\x00"+r.MessageID] {
+			return Counts{}, errors.New("the export holds a folder membership for mail it does not carry")
+		}
+	}
+	for _, c := range a.SyncState {
+		if !ids[c.Account] {
+			return Counts{}, errors.New("the export holds a sync position for an account it does not list")
 		}
 	}
 	// Passwords go in as one atomic write first; if the database step then fails they are put back, so a
-	// failed import leaves the hub as it was.
+	// failed import leaves the hub as it was. A password that cannot be put back is reported.
 	previous := map[string]*string{}
 	for name := range a.AccountSecrets {
 		old, found, err := v.Get(name)
@@ -170,23 +202,20 @@ func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, 
 	}
 	n, err := st.Restore(sn)
 	if err != nil {
+		errs := []error{err}
 		for name, old := range previous {
 			if old == nil {
-				v.Delete(name)
+				errs = append(errs, v.Delete(name))
 			} else {
-				v.Set(name, *old)
+				errs = append(errs, v.Set(name, *old))
 			}
 		}
-		return Counts{}, err
+		return Counts{}, errors.Join(errs...)
 	}
-	return Counts{Accounts: len(a.Accounts), Messages: n}, nil
-}
-
-func hasAccount(as []store.Account, id string) bool {
-	for _, a := range as {
-		if a.ID == id {
-			return true
+	for name := range a.AccountSecrets {
+		if err := st.OwnSecret(name); err != nil {
+			return Counts{}, err
 		}
 	}
-	return false
+	return Counts{Accounts: len(a.Accounts), Messages: n}, nil
 }
