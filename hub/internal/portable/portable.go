@@ -195,9 +195,10 @@ func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, 
 		}
 		sn.Owned = append(sn.Owned, name)
 	}
-	// Passwords go in as one atomic write first; if the database step then fails they are deleted again, so a
-	// failed import leaves the hub as it was. A password that cannot be removed is reported. Ownership is
-	// recorded inside the database transaction with the accounts.
+	// Passwords go in first, then the database restore runs in one transaction. When it fails the new
+	// passwords are deleted again; a deletion that fails is reported by name, because that entry stays in the
+	// vault and blocks a retry (an existing name is never overwritten) until the operator removes it.
+	// Ownership is recorded inside the database transaction with the accounts.
 	if err := v.SetMany(a.AccountSecrets); err != nil {
 		return Counts{}, err
 	}
@@ -205,7 +206,9 @@ func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, 
 	if err != nil {
 		errs := []error{err}
 		for name := range a.AccountSecrets {
-			errs = append(errs, v.Delete(name))
+			if derr := v.Delete(name); derr != nil {
+				errs = append(errs, fmt.Errorf("credential %q was written and could not be removed: %w", name, derr))
+			}
 		}
 		return Counts{}, errors.Join(errs...)
 	}

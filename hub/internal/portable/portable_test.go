@@ -229,15 +229,15 @@ func (brokenDelete) Delete(string) error { return errDelete }
 var errDelete = errors.New("keychain refused the delete")
 
 // Intent (finding "archive-consistent-restore"): when the database step fails and a password cannot be
-// put back, the import says so rather than reporting only the first error.
+// put back, the import names the credential left behind rather than reporting only the first error.
 func TestImportReportsAFailedRollback(t *testing.T) {
 	m := store.Message{Account: "a1", Folder: "INBOX", UIDValidity: 1, UID: 1, MessageID: "m@x", ThreadKey: "t", Subject: "s", SentAt: time.Unix(1, 0)}
 	a := archive{Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{"imap-a1": "pw"}, Messages: []store.Message{m}}
 	_, dst, dv := newHub(t)
 	data, _ := seal(a, "a long passphrase")
 	_, err := Import(data, "a long passphrase", dst, brokenDelete{dv, dst})
-	if err == nil || !strings.Contains(err.Error(), errDelete.Error()) {
-		t.Fatalf("err = %v, want it to carry the failed rollback", err)
+	if err == nil || !strings.Contains(err.Error(), errDelete.Error()) || !strings.Contains(err.Error(), `"imap-a1"`) {
+		t.Fatalf("err = %v, want it to name the credential left behind and carry the failed rollback", err)
 	}
 }
 
