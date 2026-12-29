@@ -1,6 +1,7 @@
 package imapsync
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -542,13 +543,101 @@ func TestEnvelopeStandsInForAHeaderFieldList(t *testing.T) {
 	}
 }
 
-func TestOnlyTemporaryRefusalsAreRetried(t *testing.T) {
-	for code, want := range map[imap.ResponseCode]bool{
-		imap.ResponseCodeUnavailable: true, imap.ResponseCodeServerBug: true, imap.ResponseCodeLimit: true,
-		imap.ResponseCodeNonExistent: false, imap.ResponseCodeParse: false, "": false,
-	} {
-		if got := temporaryRefusal(&imap.Error{Type: imap.StatusResponseTypeNo, Code: code}); got != want {
-			t.Errorf("code %q: retried = %v, want %v", code, got, want)
+// refusingProxy answers every client command that contains marker with a plain NO while refuse is set, and
+// forwards everything else, so a test can make a server refuse one kind of fetch and later stop refusing.
+func refusingProxy(t *testing.T, target, marker string, refuse *atomic.Bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go io.Copy(c, up)
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if refuse.Load() && strings.Contains(line, marker) {
+						tag, _, _ := strings.Cut(line, " ")
+						fmt.Fprintf(c, "%s NO the server could not do that\r\n", tag)
+						continue
+					}
+					io.WriteString(up, line)
+				}
+			}()
 		}
+	}()
+	return ln.Addr().String()
+}
+
+func largeAttachmentMail(subject, id, word string) []byte {
+	pad := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("PADDING"), 200000))
+	return bigMail(subject, id, "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\n"+word+" text\r\n"+
+		"--XX\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\n"+pad+"\r\n--XX--\r\n")
+}
+
+// Intent (review finding "imap-large-mail-compatibility"): an unclassified refusal of a large message is not
+// treated as the message being gone: the cursor stays behind it, and when the refusal clears the message and
+// the mail after it are stored.
+func TestARefusalThatLaterClearsLosesNoMail(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.Append(largeAttachmentMail("Heron photos", "heron@example.net", "heron"))
+	srv.Append(bigMail("After the photos", "after@example.net", "\r\nplain words about a kestrel\r\n"))
+	var refuse atomic.Bool
+	refuse.Store(true)
+	acct.Addr = refusingProxy(t, acct.Addr, "BODYSTRUCTURE", &refuse)
+	if _, err := Sync(context.Background(), acct, st); err == nil {
+		t.Fatal("a refused message was passed over without an error")
+	}
+	if hits, _ := st.Search("heron", 10); len(hits) != 0 {
+		t.Fatal("heron stored while its fetch was refused")
+	}
+	refuse.Store(false)
+	sync(t, acct, st)
+	for _, w := range []string{"heron", "kestrel"} {
+		if hits, _ := st.Search(w, 10); len(hits) != 1 {
+			t.Errorf("%q: %d hits after the refusal cleared, want 1", w, len(hits))
+		}
+	}
+}
+
+// Intent (review finding "imap-large-mail-compatibility"): a large mail whose own header field is bigger
+// than the metadata limit is skipped, observably, without taking the mail after it down, and is not asked
+// for again.
+func TestOversizedMetadataIsBoundedAndLaterMailStillSyncs(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.Append(largeAttachmentMail(strings.Repeat("S", 2<<20), "huge@example.net", "ibis"))
+	srv.Append(bigMail("After the huge one", "after2@example.net", "\r\nplain words about a plover\r\n"))
+	proxy, sent := countingProxy(t, acct.Addr)
+	acct.Addr = proxy
+	if n := sync(t, acct, st); n != 1 {
+		t.Fatalf("added %d, want only the later mail", n)
+	}
+	if hits, _ := st.Search("plover", 10); len(hits) != 1 {
+		t.Error("the mail after the oversized one was not stored")
+	}
+	if hits, _ := st.Search("ibis", 10); len(hits) != 0 {
+		t.Error("the oversized message was stored")
+	}
+	if got := sent.Load(); got > 3<<20 {
+		t.Errorf("server sent %d bytes; the 2 MiB field was read", got)
+	}
+	if _, last, _ := st.SyncPosition(acctID, "INBOX"); last != 2 {
+		t.Errorf("cursor at %d, want 2 (past the skipped message)", last)
 	}
 }
