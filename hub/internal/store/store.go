@@ -731,6 +731,10 @@ func ftsQuery(q string) (string, error) {
 // Search finds conversations holding every word of q in a subject, sender or
 // body. Each conversation appears once, with the snippet of its best-matching
 // message taken from whichever column matched.
+// betweenSearchReads runs after the ranked read and before the snippet and conversation reads; a test uses
+// it to start a writer exactly there.
+var betweenSearchReads = func() {}
+
 func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 	fq, err := ftsQuery(q)
 	if err != nil {
@@ -776,6 +780,7 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 		return nil, err
 	}
 	rows.Close()
+	betweenSearchReads()
 	out := []SearchHit{}
 	for _, h := range hits {
 		if err := tx.QueryRow(`SELECT snippet(messages_fts, -1, '[', ']', '…', 12) FROM messages_fts WHERE messages_fts MATCH ? AND rowid=?`, fq, h.id).Scan(&h.snip); err != nil {

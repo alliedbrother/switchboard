@@ -533,6 +533,44 @@ func TestSearchStaysWholeWhileAFolderIsRebuilt(t *testing.T) {
 	}
 }
 
+// Intent (finding "remaining-rejection-evidence"): a rebuild that starts exactly between a search's ranked
+// read and its snippet read neither fails the search nor hides its hit. The hook starts the writer at that
+// gap on every round; the search transaction holds the only connection, so the writer lands after it.
+func TestSearchSurvivesARebuildStartedBetweenItsReads(t *testing.T) {
+	s := withAccounts(t, "acct1")
+	base := msg(1, "T", "Pelican plan", "pelican body", time.Now())
+	if _, err := s.AddMessage(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { betweenSearchReads = func() {} })
+	for v := uint32(2); v < 40; v++ {
+		done := make(chan error, 1)
+		betweenSearchReads = func() {
+			go func() {
+				if err := s.BeginRebuild("acct1", "INBOX"); err != nil {
+					done <- err
+					return
+				}
+				m := base
+				m.UIDValidity, m.Staged = v, true
+				if _, err := s.AddMessage(m); err != nil {
+					done <- err
+					return
+				}
+				done <- s.CommitRebuild("acct1", "INBOX", v, 1)
+			}()
+		}
+		hits, err := s.Search("pelican", 10)
+		betweenSearchReads = func() {}
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("round %d: %d hits, err %v", v, len(hits), err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("round %d: rebuild: %v", v, err)
+		}
+	}
+}
+
 // Intent (finding "scenario-adverse-assertions"): a rebuild that merges a provisional thread moves only
 // its own staged mail; a visible thread filed under the same key stays where it is.
 func TestStagedThreadMergeLeavesALiveThreadUnderTheSameKey(t *testing.T) {
