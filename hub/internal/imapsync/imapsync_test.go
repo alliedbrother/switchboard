@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
@@ -390,5 +391,51 @@ func TestStoredTextIsCapped(t *testing.T) {
 	}
 	if hits, _ := st.Search("lighthouse", 10); len(hits) != 0 {
 		t.Error("text past the stored cap was indexed")
+	}
+}
+
+// Intent (finding "imap-large-mail-compatibility"): a large mail whose first text part is an attached file
+// is indexed like the normal parser would, by its inline text; the attached text is not the body.
+func TestLargeMailDoesNotTakeAnAttachedTextFileAsItsBody(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	pad := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("PADDING"), 200000))
+	body := "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n" +
+		"--XX\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=notes.txt\r\n\r\nflamingo only in the attached file\r\n" +
+		"--XX\r\nContent-Type: text/plain\r\n\r\nheron in the inline text\r\n" +
+		"--XX\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\n" + pad + "\r\n--XX--\r\n"
+	srv.Append(bigMail("Attached notes", "att@example.net", body))
+	if n := sync(t, acct, st); n != 1 {
+		t.Fatalf("added %d, want 1", n)
+	}
+	if hits, _ := st.Search("heron", 10); len(hits) != 1 {
+		t.Errorf("inline text not indexed")
+	}
+	if hits, _ := st.Search("flamingo", 10); len(hits) != 0 {
+		t.Errorf("attached file text was indexed as the body")
+	}
+}
+
+// Intent (finding "imap-large-mail-compatibility"): a large mail's headers are fetched by a fixed list of
+// fields, so a mail carrying a very large header block transfers only what the parser reads.
+func TestLargeMailHeaderTransferIsBounded(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	var junk strings.Builder
+	for i := 0; i < 6000; i++ {
+		fmt.Fprintf(&junk, "X-Filler-%d: %s\r\n", i, strings.Repeat("h", 100))
+	}
+	pad := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("PADDING"), 200000))
+	body := junk.String() + "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\ncormorant text\r\n" +
+		"--XX\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\n" + pad + "\r\n--XX--\r\n"
+	srv.Append(bigMail("Heavy headers", "hdr@example.net", body))
+	proxy, sent := countingProxy(t, acct.Addr)
+	acct.Addr = proxy
+	if n := sync(t, acct, st); n != 1 {
+		t.Fatalf("added %d, want 1", n)
+	}
+	if hits, _ := st.Search("cormorant", 10); len(hits) != 1 {
+		t.Errorf("text part not indexed")
+	}
+	if got := sent.Load(); got > 100_000 {
+		t.Errorf("server sent %d bytes; the 600 KB header block was transferred", got)
 	}
 }

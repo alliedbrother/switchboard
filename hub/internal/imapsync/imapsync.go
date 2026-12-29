@@ -268,10 +268,17 @@ func fetchBodies(c *imapclient.Client, uids []imap.UID) ([]*imapclient.FetchMess
 	}
 	for _, u := range large {
 		b, err := fetchHead(c, u)
-		if err != nil {
+		var refusal *imap.Error
+		switch {
+		case err == nil:
+			out = append(out, b)
+		case errors.As(err, &refusal):
+			// The server refused this one message's pieces: it is skipped like an unparsable message, and
+			// the rest of the batch goes on. A broken connection is not a refusal and still aborts.
+			out = append(out, &imapclient.FetchMessageBuffer{UID: u})
+		default:
 			return nil, err
 		}
-		out = append(out, b)
 	}
 	return out, nil
 }
@@ -283,17 +290,27 @@ func sectionBytes(b *imapclient.FetchMessageBuffer) []byte {
 	return b.BodySection[0].Bytes
 }
 
+var headFields = []string{"Subject", "Message-Id", "Date", "From", "References", "In-Reply-To"}
+
 // fetchHead builds a message from a large one's headers and its first readable text part.
 func fetchHead(c *imapclient.Client, uid imap.UID) (*imapclient.FetchMessageBuffer, error) {
 	var one imap.UIDSet
 	one.AddNum(uid)
-	st, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodyStructure: &imap.FetchItemBodyStructure{}}).Collect()
-	if err != nil || len(st) == 0 {
-		return nil, fmt.Errorf("uid %d: body structure: %v", uid, err)
+	// Extended structure carries the dispositions that tell an attached file from inline text.
+	st, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodyStructure: &imap.FetchItemBodyStructure{Extended: true}}).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("uid %d: body structure: %w", uid, err)
 	}
-	hd, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Specifier: imap.PartSpecifierHeader, Peek: true}}}).Collect()
-	if err != nil || len(hd) == 0 {
-		return nil, fmt.Errorf("uid %d: header: %v", uid, err)
+	if len(st) == 0 {
+		return &imapclient.FetchMessageBuffer{UID: uid}, nil
+	}
+	// Only the fields the parser reads: a message with a huge header block costs the same as any other.
+	hd, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{{Specifier: imap.PartSpecifierHeader, HeaderFields: headFields, Peek: true}}}).Collect()
+	if err != nil {
+		return nil, fmt.Errorf("uid %d: header: %w", uid, err)
+	}
+	if len(hd) == 0 {
+		return &imapclient.FetchMessageBuffer{UID: uid}, nil
 	}
 	header, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(sectionBytes(hd[0]))))
 	if err != nil {
@@ -304,10 +321,12 @@ func fetchHead(c *imapclient.Client, uid imap.UID) (*imapclient.FetchMessageBuff
 	if part != nil && part.Size <= maxRaw {
 		sec := &imap.FetchItemBodySection{Part: path, Peek: true}
 		got, err := c.Fetch(one, &imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{sec}}).Collect()
-		if err != nil || len(got) == 0 {
-			return nil, fmt.Errorf("uid %d: text part: %v", uid, err)
+		if err != nil {
+			return nil, fmt.Errorf("uid %d: text part: %w", uid, err)
 		}
-		text = sectionBytes(got[0])
+		if len(got) > 0 {
+			text = sectionBytes(got[0])
+		}
 	}
 	for _, k := range []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition", "Mime-Version"} {
 		header.Del(k)
@@ -340,6 +359,10 @@ func firstTextPart(bs imap.BodyStructure) ([]int, *imap.BodyStructureSinglePart)
 	bs.Walk(func(path []int, p imap.BodyStructure) bool {
 		sp, ok := p.(*imap.BodyStructureSinglePart)
 		if !ok || !strings.EqualFold(sp.Type, "text") {
+			return true
+		}
+		// The normal parser reads only inline text; an attachment that happens to be text is not the body.
+		if d := sp.Disposition(); d != nil && strings.EqualFold(d.Value, "attachment") {
 			return true
 		}
 		switch strings.ToLower(sp.Subtype) {
