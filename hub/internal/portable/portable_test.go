@@ -284,3 +284,32 @@ func TestImportedHubResumesFromItsCursorAfterReopen(t *testing.T) {
 		t.Errorf("messages after reopen and sync = %d, want 6", n)
 	}
 }
+
+// Intent (review finding "archive-consistent-restore"): an archive whose credential name is already used on
+// the destination is refused without overwriting it; a restored credential becomes hub-owned together with
+// its account, so removing the account later queues its deletion.
+func TestImportNeverOverwritesADestinationCredentialAndOwnsWhatItRestores(t *testing.T) {
+	a := archive{Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{"imap-a1": "restored"}}
+	data, _ := seal(a, "a long passphrase")
+
+	_, dst, dv := newHub(t)
+	dst.AddAccount(store.Account{ID: "other", Name: "other", Kind: "imap", Addr: "x:993", Security: "tls", User: "me", Folders: []string{"INBOX"}, SecretName: "vault:imap-a1"})
+	dv.Set("imap-a1", "theirs")
+	if _, err := Import(data, "a long passphrase", dst, dv); err == nil {
+		t.Fatal("import over a used credential name succeeded")
+	}
+	if v, _, _ := dv.Get("imap-a1"); v != "theirs" {
+		t.Errorf("destination credential overwritten: %q", v)
+	}
+
+	_, clean, cv := newHub(t)
+	if _, err := Import(data, "a long passphrase", clean, cv); err != nil {
+		t.Fatal(err)
+	}
+	if err := clean.RemoveAccount("a1", false); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := clean.PendingCleanups(); !reflect.DeepEqual(pending, []string{"imap-a1"}) {
+		t.Errorf("a restored credential was not hub-owned: pending cleanups %v", pending)
+	}
+}

@@ -855,6 +855,8 @@ type Snapshot struct {
 	Messages []Message
 	Refs     []FolderRef
 	Sync     []SyncState
+	// Owned names the vault entries the restore creates; they become hub-owned in the same transaction.
+	Owned []string
 }
 
 // Snapshot reads accounts, mail, folder memberships and sync positions in one transaction, so a sync that
@@ -927,6 +929,14 @@ func (s *Store) Restore(sn Snapshot) (int, error) {
 	}
 	for _, p := range sn.Sync {
 		if err := setPosition(tx, p.Account, p.Folder, p.UIDValidity, p.LastUID); err != nil {
+			return 0, err
+		}
+	}
+	for _, name := range sn.Owned {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO owned_secrets(name) VALUES (?)`, name); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM pending_cleanup WHERE name=?`, name); err != nil {
 			return 0, err
 		}
 	}

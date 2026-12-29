@@ -87,6 +87,12 @@ func run(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
+		// The same lock as sync, add, remove, export and import: a credential never changes under them.
+		unlock, err := app.Hub.Lock()
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		return app.Vault.Set(pos[0], strings.TrimRight(string(b), "\r\n"))
 	case "devices":
 		ds, err := app.Store.Devices()

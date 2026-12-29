@@ -183,39 +183,31 @@ func Import(data []byte, pass string, st *store.Store, v secret.Store) (Counts, 
 			return Counts{}, errors.New("the export holds a sync position for an account it does not list")
 		}
 	}
-	// Passwords go in as one atomic write first; if the database step then fails they are put back, so a
-	// failed import leaves the hub as it was. A password that cannot be put back is reported.
-	previous := map[string]*string{}
+	// Every credential the archive brings must be new here: the restore never overwrites one this hub
+	// already holds, which belongs to a mailbox or an operator here.
 	for name := range a.AccountSecrets {
-		old, found, err := v.Get(name)
+		_, found, err := v.Get(name)
 		if err != nil {
 			return Counts{}, err
 		}
 		if found {
-			previous[name] = &old
-		} else {
-			previous[name] = nil
+			return Counts{}, fmt.Errorf("this hub already holds a credential named %q; import into a hub without it", name)
 		}
+		sn.Owned = append(sn.Owned, name)
 	}
+	// Passwords go in as one atomic write first; if the database step then fails they are deleted again, so a
+	// failed import leaves the hub as it was. A password that cannot be removed is reported. Ownership is
+	// recorded inside the database transaction with the accounts.
 	if err := v.SetMany(a.AccountSecrets); err != nil {
 		return Counts{}, err
 	}
 	n, err := st.Restore(sn)
 	if err != nil {
 		errs := []error{err}
-		for name, old := range previous {
-			if old == nil {
-				errs = append(errs, v.Delete(name))
-			} else {
-				errs = append(errs, v.Set(name, *old))
-			}
+		for name := range a.AccountSecrets {
+			errs = append(errs, v.Delete(name))
 		}
 		return Counts{}, errors.Join(errs...)
-	}
-	for name := range a.AccountSecrets {
-		if err := st.OwnSecret(name); err != nil {
-			return Counts{}, err
-		}
 	}
 	return Counts{Accounts: len(a.Accounts), Messages: n}, nil
 }
