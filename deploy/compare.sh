@@ -47,7 +47,7 @@ def mask(o):
     return o
 print(json.dumps(mask(d),indent=1,sort_keys=True,ensure_ascii=False))'; }
 
-# quokka appears only in a message body; Saturday only in a subject. Each hit must be the one expected
+# quokka appears only in the body of the cafe message; Saturday only in its subject. Each hit must be the one expected
 # conversation, with a snippet that marks the word, on both hubs.
 expect_hit() { # file word subject-fragment
   python3 - "$1" "$2" "$3" <<'PY'
@@ -72,7 +72,7 @@ for name in "conversations:/v1/conversations:4" "search-quokka:/v1/search?q=quok
   echo "same: $f ($got conversations)"
 done
 for side in docker native; do
-  expect_hit "$OUT/$side-search-quokka.raw.json" quokka "Lease renewal"
+  expect_hit "$OUT/$side-search-quokka.raw.json" quokka "meetup on Saturday"
   expect_hit "$OUT/$side-search-saturday.raw.json" Saturday "meetup on Saturday"
 done
 echo "same: both words find their one expected conversation, with a marked snippet, on both hubs"
