@@ -104,6 +104,15 @@ func (v *Vault) Set(name, value string) error {
 	return v.update(func(m map[string]string) { m[name] = value })
 }
 
+// SetMany writes every entry in one atomic update: all of them are stored or none.
+func (v *Vault) SetMany(entries map[string]string) error {
+	return v.update(func(m map[string]string) {
+		for k, val := range entries {
+			m[k] = val
+		}
+	})
+}
+
 func (v *Vault) Delete(name string) error {
 	return v.update(func(m map[string]string) { delete(m, name) })
 }

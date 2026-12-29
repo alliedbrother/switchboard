@@ -143,16 +143,20 @@ func (s *Store) SeedRemoved(id string) (bool, error) {
 }
 
 // UpsertAccount adds the account or updates its connection settings.
-func (s *Store) UpsertAccount(a Account) error {
+func (s *Store) UpsertAccount(a Account) error { return upsertAccount(s.db, a) }
+
+func upsertAccount(x execer, a Account) error {
 	f, _ := json.Marshal(a.Folders)
-	_, err := s.db.Exec(`INSERT INTO accounts(id, name, kind, addr, security, user, folders, secret_name) VALUES (?,?,?,?,?,?,?,?)
+	_, err := x.Exec(`INSERT INTO accounts(id, name, kind, addr, security, user, folders, secret_name) VALUES (?,?,?,?,?,?,?,?)
 	 ON CONFLICT(id) DO UPDATE SET name=excluded.name, security=excluded.security, folders=excluded.folders, secret_name=excluded.secret_name`,
 		a.ID, a.Name, a.Kind, a.Addr, a.Security, a.User, string(f), a.SecretName)
 	return err
 }
 
-func (s *Store) Accounts() ([]Account, error) {
-	rows, err := s.db.Query(`SELECT id, name, kind, addr, security, user, folders, secret_name, last_sync_at, last_error FROM accounts ORDER BY name`)
+func (s *Store) Accounts() ([]Account, error) { return accountsFrom(s.db) }
+
+func accountsFrom(q queryer) ([]Account, error) {
+	rows, err := q.Query(`SELECT id, name, kind, addr, security, user, folders, secret_name, last_sync_at, last_error FROM accounts ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -225,10 +229,12 @@ type Message struct {
 // AddMessage stores a message; it reports false when the message was already
 // stored. A copy of a stored Message-ID from another folder is kept as a membership of the one indexed
 // message, so resetting either folder later cannot lose mail the other still holds.
-func (s *Store) AddMessage(m Message) (bool, error) {
+func (s *Store) AddMessage(m Message) (bool, error) { return addMessage(s.db, m) }
+
+func addMessage(x execer, m Message) (bool, error) {
 	live := liveFlag(m.Staged)
 	// A sync still running when its account is removed must not put the mail back.
-	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
+	res, err := x.Exec(`INSERT OR IGNORE INTO messages
 	 (account, folder, uidvalidity, uid, live, message_id, thread_key, conv_id, subject, from_name, from_addr, sent_at, body)
 	 SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?)`,
 		m.Account, m.Folder, m.UIDValidity, m.UID, live, m.MessageID, m.ThreadKey, convID(m.Account, m.ThreadKey),
@@ -242,7 +248,7 @@ func (s *Store) AddMessage(m Message) (bool, error) {
 	if m.MessageID == "" {
 		return false, nil
 	}
-	_, err = s.db.Exec(`INSERT OR IGNORE INTO folder_refs(account, message_id, folder, uidvalidity, uid, live)
+	_, err = x.Exec(`INSERT OR IGNORE INTO folder_refs(account, message_id, folder, uidvalidity, uid, live)
 	 SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM messages WHERE account=? AND message_id=? AND live=?
 	   AND NOT (folder=? AND uidvalidity=? AND uid=?))`,
 		m.Account, m.MessageID, m.Folder, m.UIDValidity, m.UID, live, m.Account, m.MessageID, live, m.Folder, m.UIDValidity, m.UID)
@@ -625,8 +631,10 @@ func (s *Store) Search(q string, limit int) ([]SearchHit, error) {
 }
 
 // AllMessages returns every live message, oldest first, for export.
-func (s *Store) AllMessages() ([]Message, error) {
-	rows, err := s.db.Query(`SELECT account, folder, uidvalidity, uid, message_id, thread_key, subject, from_name, from_addr, sent_at, body
+func (s *Store) AllMessages() ([]Message, error) { return allMessagesFrom(s.db) }
+
+func allMessagesFrom(q queryer) ([]Message, error) {
+	rows, err := q.Query(`SELECT account, folder, uidvalidity, uid, message_id, thread_key, subject, from_name, from_addr, sent_at, body
 	 FROM messages WHERE live=1 ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -650,8 +658,10 @@ type SyncState struct {
 	UIDValidity, LastUID uint32
 }
 
-func (s *Store) SyncStates() ([]SyncState, error) {
-	rows, err := s.db.Query(`SELECT account, folder, uidvalidity, last_uid FROM sync_state ORDER BY account, folder`)
+func (s *Store) SyncStates() ([]SyncState, error) { return syncStatesFrom(s.db) }
+
+func syncStatesFrom(q queryer) ([]SyncState, error) {
+	rows, err := q.Query(`SELECT account, folder, uidvalidity, last_uid FROM sync_state ORDER BY account, folder`)
 	if err != nil {
 		return nil, err
 	}
@@ -665,4 +675,94 @@ func (s *Store) SyncStates() ([]SyncState, error) {
 		out = append(out, st)
 	}
 	return out, rows.Err()
+}
+
+// FolderRef is a folder that also holds a message already stored under another folder.
+type FolderRef struct {
+	Account, MessageID, Folder string
+	UIDValidity, UID           uint32
+}
+
+// Snapshot is the whole visible state of the hub read at one moment.
+type Snapshot struct {
+	Accounts []Account
+	Messages []Message
+	Refs     []FolderRef
+	Sync     []SyncState
+}
+
+// Snapshot reads accounts, mail, folder memberships and sync positions in one transaction, so a sync that
+// finishes meanwhile cannot leave mail without its position or the reverse.
+func (s *Store) Snapshot() (Snapshot, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer tx.Rollback()
+	var sn Snapshot
+	if sn.Accounts, err = accountsFrom(tx); err != nil {
+		return sn, err
+	}
+	if sn.Messages, err = allMessagesFrom(tx); err != nil {
+		return sn, err
+	}
+	rows, err := tx.Query(`SELECT account, message_id, folder, uidvalidity, uid FROM folder_refs WHERE live=1 ORDER BY account, folder, uid`)
+	if err != nil {
+		return sn, err
+	}
+	for rows.Next() {
+		var r FolderRef
+		if err := rows.Scan(&r.Account, &r.MessageID, &r.Folder, &r.UIDValidity, &r.UID); err != nil {
+			rows.Close()
+			return sn, err
+		}
+		sn.Refs = append(sn.Refs, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return sn, err
+	}
+	sn.Sync, err = syncStatesFrom(tx)
+	return sn, err
+}
+
+// Restore writes a snapshot into the store in one transaction: it is applied whole or not at all. It
+// reports how many messages were new.
+func (s *Store) Restore(sn Snapshot) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	for _, a := range sn.Accounts {
+		if err := upsertAccount(tx, a); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM seed_removed WHERE id=?`, a.ID); err != nil {
+			return 0, err
+		}
+	}
+	n := 0
+	for _, m := range sn.Messages {
+		ok, err := addMessage(tx, m)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			n++
+		}
+	}
+	for _, r := range sn.Refs {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO folder_refs(account, message_id, folder, uidvalidity, uid, live)
+		 SELECT ?,?,?,?,?,1 WHERE EXISTS (SELECT 1 FROM messages WHERE account=? AND message_id=? AND live=1)`,
+			r.Account, r.MessageID, r.Folder, r.UIDValidity, r.UID, r.Account, r.MessageID); err != nil {
+			return 0, err
+		}
+	}
+	for _, p := range sn.Sync {
+		if err := setPosition(tx, p.Account, p.Folder, p.UIDValidity, p.LastUID); err != nil {
+			return 0, err
+		}
+	}
+	return n, tx.Commit()
 }

@@ -26,6 +26,7 @@ type archive struct {
 	Accounts       []account
 	AccountSecrets map[string]string // vault entry name -> value
 	Messages       []store.Message
+	Refs           []store.FolderRef
 	SyncState      []store.SyncState
 }
 
@@ -40,6 +41,13 @@ type account struct {
 	SecretName                           string
 }
 
+func refKind(ref string) string {
+	if i := strings.Index(ref, ":"); i > 0 {
+		return ref[:i] + ":"
+	}
+	return "unknown reference"
+}
+
 type Counts struct{ Accounts, Messages int }
 
 func Export(st *store.Store, v *secret.Vault, pass string) ([]byte, error) {
@@ -47,18 +55,15 @@ func Export(st *store.Store, v *secret.Vault, pass string) ([]byte, error) {
 		return nil, errors.New("passphrase must be at least 8 characters")
 	}
 	a := archive{Version: 1, AccountSecrets: map[string]string{}}
-	var err error
-	accts, err := st.Accounts()
+	sn, err := st.Snapshot()
 	if err != nil {
 		return nil, err
 	}
-	for _, x := range accts {
+	for _, x := range sn.Accounts {
 		a.Accounts = append(a.Accounts, account{x.ID, x.Name, x.Kind, x.Addr, x.Security, x.User, x.Folders, x.SecretName})
-	}
-	for _, ac := range a.Accounts {
-		name, ok := strings.CutPrefix(ac.SecretName, "vault:")
+		name, ok := strings.CutPrefix(x.SecretName, "vault:")
 		if !ok {
-			continue
+			return nil, fmt.Errorf("account %q keeps its password outside the vault (%s), so an export could not restore it; move it into the vault with `switchboard-hub secret` first", x.Name, refKind(x.SecretName))
 		}
 		if v == nil {
 			return nil, errors.New("accounts use the vault but no vault is open")
@@ -67,16 +72,16 @@ func Export(st *store.Store, v *secret.Vault, pass string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if found {
-			a.AccountSecrets[name] = val
+		if !found {
+			return nil, fmt.Errorf("account %q has no password in the vault (entry %q), so an export could not restore it; create it with `switchboard-hub secret`", x.Name, name)
 		}
+		a.AccountSecrets[name] = val
 	}
-	if a.Messages, err = st.AllMessages(); err != nil {
-		return nil, err
-	}
-	if a.SyncState, err = st.SyncStates(); err != nil {
-		return nil, err
-	}
+	a.Messages, a.Refs, a.SyncState = sn.Messages, sn.Refs, sn.Sync
+	return seal(a, pass)
+}
+
+func seal(a archive, pass string) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	if err := json.NewEncoder(zw).Encode(a); err != nil {
@@ -125,34 +130,63 @@ func Import(data []byte, pass string, st *store.Store, v *secret.Vault) (Counts,
 	if a.Version != 1 {
 		return Counts{}, fmt.Errorf("unsupported export version %d", a.Version)
 	}
-	if len(a.AccountSecrets) > 0 && v == nil {
+	// Everything is checked before the destination changes.
+	if len(a.Accounts) > 0 && v == nil {
 		return Counts{}, errors.New("the export holds account passwords; configure master_key_file on this hub first")
 	}
-	for name, val := range a.AccountSecrets {
-		if err := v.Set(name, val); err != nil {
-			return Counts{}, err
-		}
-	}
+	sn := store.Snapshot{Messages: a.Messages, Refs: a.Refs, Sync: a.SyncState}
 	for _, ac := range a.Accounts {
-		if err := st.UpsertAccount(store.Account{ID: ac.ID, Name: ac.Name, Kind: ac.Kind, Addr: ac.Addr, Security: ac.Security,
-			User: ac.User, Folders: ac.Folders, SecretName: ac.SecretName}); err != nil {
-			return Counts{}, err
+		name, ok := strings.CutPrefix(ac.SecretName, "vault:")
+		if !ok {
+			return Counts{}, fmt.Errorf("account %q keeps its password outside the vault; this export cannot restore it", ac.Name)
+		}
+		if _, ok := a.AccountSecrets[name]; !ok {
+			return Counts{}, fmt.Errorf("the export has no password for account %q", ac.Name)
+		}
+		sn.Accounts = append(sn.Accounts, store.Account{ID: ac.ID, Name: ac.Name, Kind: ac.Kind, Addr: ac.Addr, Security: ac.Security,
+			User: ac.User, Folders: ac.Folders, SecretName: ac.SecretName})
+	}
+	for _, m := range a.Messages {
+		if !hasAccount(sn.Accounts, m.Account) {
+			return Counts{}, fmt.Errorf("the export holds mail for an account it does not list")
 		}
 	}
-	n := 0
-	for _, m := range a.Messages {
-		ok, err := st.AddMessage(m)
+	// Passwords go in as one atomic write first; if the database step then fails they are put back, so a
+	// failed import leaves the hub as it was.
+	previous := map[string]*string{}
+	for name := range a.AccountSecrets {
+		old, found, err := v.Get(name)
 		if err != nil {
 			return Counts{}, err
 		}
-		if ok {
-			n++
+		if found {
+			previous[name] = &old
+		} else {
+			previous[name] = nil
 		}
 	}
-	for _, s := range a.SyncState {
-		if err := st.SetSyncPosition(s.Account, s.Folder, s.UIDValidity, s.LastUID); err != nil {
-			return Counts{}, err
+	if err := v.SetMany(a.AccountSecrets); err != nil {
+		return Counts{}, err
+	}
+	n, err := st.Restore(sn)
+	if err != nil {
+		for name, old := range previous {
+			if old == nil {
+				v.Delete(name)
+			} else {
+				v.Set(name, *old)
+			}
 		}
+		return Counts{}, err
 	}
 	return Counts{Accounts: len(a.Accounts), Messages: n}, nil
+}
+
+func hasAccount(as []store.Account, id string) bool {
+	for _, a := range as {
+		if a.ID == id {
+			return true
+		}
+	}
+	return false
 }

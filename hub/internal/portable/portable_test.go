@@ -5,7 +5,9 @@ import (
 	"context"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/switchboard-app/switchboard/hub/internal/hub"
 	"github.com/switchboard-app/switchboard/hub/internal/secret"
@@ -96,5 +98,65 @@ func TestExportImportRefusesBadInput(t *testing.T) {
 	}
 	if _, err := Import([]byte("hello"), "a long passphrase", dst, dv); err == nil {
 		t.Error("random file accepted")
+	}
+}
+
+// Intent (finding "archive-consistent-restore"): an export that could not restore an account's password is
+// refused with the account named, rather than silently leaving the password out.
+func TestExportRefusesAccountsItCannotRestore(t *testing.T) {
+	_, st, v := newHub(t)
+	if err := st.AddAccount(store.Account{ID: "a1", Name: "envbox", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "env:PW"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(st, v, "a long passphrase"); err == nil || !strings.Contains(err.Error(), "envbox") {
+		t.Errorf("env-held password: err = %v", err)
+	}
+	st.DeleteAccount("a1")
+	if err := st.AddAccount(store.Account{ID: "a2", Name: "lostbox", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:imap-a2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(st, v, "a long passphrase"); err == nil || !strings.Contains(err.Error(), "lostbox") {
+		t.Errorf("missing vault entry: err = %v", err)
+	}
+}
+
+func goodAccount() account {
+	return account{ID: "a1", Name: "box", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:imap-a1"}
+}
+
+// Intent (finding "archive-consistent-restore"): an import that is refused or fails halfway leaves the
+// destination hub exactly as it was, and its credentials too.
+func TestFailedImportLeavesTheHubAsItWas(t *testing.T) {
+	for name, a := range map[string]archive{
+		"password kept outside the vault": {Version: 1, Accounts: []account{{ID: "a1", Name: "box", Kind: "imap", Addr: "h:993", Security: "tls", User: "u", SecretName: "env:PW"}}, AccountSecrets: map[string]string{}},
+		"password missing":                {Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{}},
+		"mail for an unlisted account":    {Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{"imap-a1": "pw"}, Messages: []store.Message{{Account: "zz", Folder: "INBOX", UIDValidity: 1, UID: 1}}},
+		// The sync position names an account the archive does not list: the database step fails after the
+		// passwords were written, and must undo them and the accounts and mail written before it.
+		"database step fails": {Version: 1, Accounts: []account{goodAccount()}, AccountSecrets: map[string]string{"imap-a1": "pw"},
+			Messages:  []store.Message{{Account: "a1", Folder: "INBOX", UIDValidity: 1, UID: 1, MessageID: "m@x", ThreadKey: "t", Subject: "kept?", SentAt: time.Unix(1, 0)}},
+			SyncState: []store.SyncState{{Account: "zz", Folder: "INBOX", UIDValidity: 1, LastUID: 1}}},
+	} {
+		_, dst, dv := newHub(t)
+		dv.Set("existing", "value")
+		data, err := seal(a, "a long passphrase")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Import(data, "a long passphrase", dst, dv); err == nil {
+			t.Errorf("%s: import succeeded", name)
+		}
+		if accts, _ := dst.Accounts(); len(accts) != 0 {
+			t.Errorf("%s: accounts written: %+v", name, accts)
+		}
+		if n, _ := dst.MessageCount(); n != 0 {
+			t.Errorf("%s: %d messages written", name, n)
+		}
+		if _, ok, _ := dv.Get("imap-a1"); ok {
+			t.Errorf("%s: password left in the vault", name)
+		}
+		if val, ok, _ := dv.Get("existing"); !ok || val != "value" {
+			t.Errorf("%s: existing vault entry lost", name)
+		}
 	}
 }
