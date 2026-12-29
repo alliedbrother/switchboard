@@ -1,7 +1,7 @@
 # Disposable demo: a GreenMail IMAP server holding test mail, and the hub image reading it.
 # Test servers only. Every published port is bound to loopback on a port Docker picks, and
 # deploy/demo.sh and deploy/compare.sh start it under their own project name (-p) so that
-# cleaning up one run never touches another. Real accounts: see deploy/hub.docker.example.json.
+# cleaning up one run never touches another. Real accounts: see deploy/hub.example.json.
 services:
   greenmail:
     image: greenmail/standalone:2.1.3

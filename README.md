@@ -50,7 +50,7 @@ never follows a redirect with its credentials.
 ```sh
 docker build -t switchboard-hub hub
 docker volume create switchboard-data
-# Provide the master key as a secret the hub user (uid 10001) can read, for example:
+# The quick path keeps the master key in the data volume (the hub user, uid 10001, owns it):
 docker run --rm -v switchboard-data:/data switchboard-hub keygen -out /data/master.key
 # Publish on loopback or your Tailscale address, never on 0.0.0.0 over plain HTTP:
 docker run -d --name switchboard -v switchboard-data:/data \
@@ -59,9 +59,9 @@ docker run -d --name switchboard -v switchboard-data:/data \
 docker exec switchboard switchboard-hub pair -config /etc/switchboard/hub.json
 ```
 
-For production mount the master key as a read-only secret (see `deploy/hub.example.json`, which expects
-`/run/secrets/switchboard_master_key`) instead of keeping it in the data volume. Set `public_url` to the address your
-devices will use.
+`deploy/hub.example.json` expects the key at `/data/master.key`. For production keep the key out of the data volume:
+mount it as a read-only secret (mode 0600, readable by uid 10001) and point `master_key_file` at it, so a copy of the
+volume alone cannot open the vault. Set `public_url` to the address your devices will use.
 
 `deploy/demo.sh` starts a disposable GreenMail test mail server with sample mail beside the hub image under its own
 Compose project, prints the inbox and a search result, and removes everything. `deploy/compare.sh DIR` also runs the
