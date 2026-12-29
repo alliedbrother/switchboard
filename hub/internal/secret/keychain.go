@@ -50,6 +50,9 @@ var keychainName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 type Keychain struct {
 	Service string
 	Run     KeychainExec
+	// File names one keychain file to use instead of the user's search list. Empty in production; the
+	// scratch-keychain check sets it so it never reads or writes the login keychain.
+	File string
 }
 
 func NewKeychain(service string) *Keychain { return &Keychain{Service: service, Run: execSecurity} }
@@ -67,6 +70,13 @@ func (k *Keychain) run(stdin string, args ...string) (string, int, error) {
 	return k.Run(stdin, args...)
 }
 
+func (k *Keychain) withFile(args ...string) []string {
+	if k.File != "" {
+		return append(args, k.File)
+	}
+	return args
+}
+
 func (k *Keychain) check(name string) error {
 	if !keychainName.MatchString(name) {
 		return fmt.Errorf("keychain: %q is not a valid secret name", name)
@@ -78,7 +88,7 @@ func (k *Keychain) Get(name string) (string, bool, error) {
 	if err := k.check(name); err != nil {
 		return "", false, err
 	}
-	out, exit, err := k.run("", "find-generic-password", "-s", k.Service, "-a", name, "-w")
+	out, exit, err := k.run("", k.withFile("find-generic-password", "-s", k.Service, "-a", name, "-w")...)
 	switch {
 	case err != nil:
 		return "", false, fmt.Errorf("keychain: %w", err)
@@ -98,7 +108,11 @@ func (k *Keychain) Set(name, value string) error {
 	if err := k.check(name); err != nil {
 		return err
 	}
-	cmd := fmt.Sprintf("add-generic-password -U -s %q -a %q -w %q\n", k.Service, name, hex.EncodeToString([]byte(value)))
+	cmd := fmt.Sprintf("add-generic-password -U -s %q -a %q -w %q", k.Service, name, hex.EncodeToString([]byte(value)))
+	if k.File != "" {
+		cmd += fmt.Sprintf(" %q", k.File)
+	}
+	cmd += "\n"
 	_, exit, err := k.run(cmd, "-i")
 	if err != nil {
 		return fmt.Errorf("keychain: %w", err)
@@ -113,7 +127,7 @@ func (k *Keychain) Delete(name string) error {
 	if err := k.check(name); err != nil {
 		return err
 	}
-	_, exit, err := k.run("", "delete-generic-password", "-s", k.Service, "-a", name)
+	_, exit, err := k.run("", k.withFile("delete-generic-password", "-s", k.Service, "-a", name)...)
 	if err != nil {
 		return fmt.Errorf("keychain: %w", err)
 	}
