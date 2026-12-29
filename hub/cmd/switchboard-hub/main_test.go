@@ -220,3 +220,56 @@ func TestServeAnswersOverHTTPSWhenACertificateIsConfigured(t *testing.T) {
 		t.Error("plain HTTP is answered on the TLS listener")
 	}
 }
+
+// Intent (finding "hub-transport-defaults"): the pairing address a hub prints without a public_url is the
+// one its listener actually answers on, and an address that cannot be known is refused instead of guessed.
+func TestPairingAddressFollowsTheRealTransport(t *testing.T) {
+	cfgPath, dir := setup(t)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := hubapp.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Listen, cfg.PublicURL = ln.Addr().String(), ""
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveOn(ctx, app, ln) }()
+	defer func() { cancel(); <-done }()
+
+	u, err := hubapp.PairingURL(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(u, "http://") {
+		t.Fatalf("plain loopback listener got %q", u)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(u + "/healthz")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("the printed address %q does not reach the listener: %v", u, err)
+	}
+	resp.Body.Close()
+
+	crt, key, _ := selfSignedCert(t, dir)
+	cfg.TLSCert, cfg.TLSKey = crt, key
+	if u, _ := hubapp.PairingURL(cfg); u != "https://"+cfg.Listen {
+		t.Errorf("TLS listener got %q", u)
+	}
+	cfg.PublicURL = "https://hub.example.net"
+	if u, _ := hubapp.PairingURL(cfg); u != "https://hub.example.net" {
+		t.Errorf("public_url not used: %q", u)
+	}
+	for _, listen := range []string{"0.0.0.0:8443", ":8443", "192.168.1.5:8443"} {
+		cfg.PublicURL, cfg.Listen = "", listen
+		if u, err := hubapp.PairingURL(cfg); err == nil {
+			t.Errorf("listen %q without public_url gave %q, want an error asking for public_url", listen, u)
+		}
+	}
+}

@@ -148,9 +148,9 @@ func pair(app *hubapp.App, qrPath string) error {
 	if err != nil {
 		return err
 	}
-	hubURL := app.Cfg.PublicURL
-	if hubURL == "" {
-		hubURL = "https://" + app.Cfg.Listen
+	hubURL, err := hubapp.PairingURL(app.Cfg)
+	if err != nil {
+		return err
 	}
 	link := hubapp.PairingLink(hubURL, code)
 	q, err := hubapp.PairingQR(link)
