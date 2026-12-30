@@ -26,7 +26,14 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 
 	pinned := func(stdin string, args []string) bool {
 		if len(args) > 0 && args[0] == "-i" {
-			return strings.Contains(stdin, `"`+file+`"`)
+			// Every command line of the batch must end with the scratch file, not merely mention it.
+			lines := strings.Split(strings.TrimSpace(stdin), "\n")
+			for _, l := range lines {
+				if !strings.HasSuffix(l, ` "`+file+`"`) {
+					return false
+				}
+			}
+			return len(lines) > 0 && lines[0] != ""
 		}
 		return len(args) > 0 && args[len(args)-1] == file
 	}
