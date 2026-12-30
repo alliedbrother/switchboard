@@ -56,8 +56,9 @@ const (
 // batchSize and afterBatch are variables so a test can stop a sync between two batches, which is the only
 // way to leave a rebuild partly staged.
 var (
-	batchSize  = 25
-	afterBatch = func() {}
+	batchSize     = 25
+	afterBatch    = func() {}
+	betweenPasses = func() {} // runs after an oversized message ends a pass, before the next connection
 )
 
 // Connector reads one IMAP account and never writes to it.
@@ -188,6 +189,7 @@ func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
 		// never holds back the mail after it.
 		log.Printf("imap %s: skipping %v", a.Name, big)
 		skip[big.skipKey] = true
+		betweenPasses()
 	}
 }
 
@@ -302,7 +304,8 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 			got[b.UID] = b
 		}
 		// Messages and placeholders are filed in UID order, and the cursor moves with each one, so a failure
-		// at any point leaves every lower UID stored and every higher one for the retry.
+		// leaves every higher UID for the retry. A lower UID is handled, not necessarily stored: unparsable
+		// mail and mail that disappeared from the server are passed over.
 		for _, u := range batch {
 			if key := (skipKey{folder, sel.UIDValidity, uint32(u)}); skip[key] {
 				ph := placeholder(a.ID, folder, sel.UIDValidity, uint32(u), rebuild)

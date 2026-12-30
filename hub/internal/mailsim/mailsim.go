@@ -87,6 +87,24 @@ func (s *Server) AppendTo(box string, raw []byte) error {
 	return err
 }
 
+// Expunge removes one INBOX message by UID, as a mailbox owner deleting mail from another client would.
+func (s *Server) Expunge(uid imap.UID) error {
+	c, err := s.client()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		return err
+	}
+	var set imap.UIDSet
+	set.AddNum(uid)
+	if err := c.Store(set, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		return err
+	}
+	return c.UIDExpunge(set).Close()
+}
+
 // AppendFixtures stores every fixture message, in file-name order.
 func (s *Server) AppendFixtures() error {
 	ents, err := fixtures.ReadDir("testdata")

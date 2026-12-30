@@ -744,21 +744,30 @@ func TestPlaceholdersInTwoFoldersDoNotCollapse(t *testing.T) {
 	}
 }
 
-// Intent (review finding "imap-placeholder-status-and-add-test"): the sync reports only placeholders it
-// actually holds, not a skip that never met its message.
-func TestOnlyRetainedPlaceholdersAreCounted(t *testing.T) {
+// Intent (review finding "imap-placeholder-status-and-add-test"): the sync reports the placeholders it holds,
+// not every skip it attempted. Two oversized messages end two passes; the first is deleted from the server
+// between them, so only the second ever gets a placeholder and the reported count is one.
+func TestSyncCountsOnlyThePlaceholdersItHolds(t *testing.T) {
 	srv, st, acct, _ := setup(t)
-	srv.AppendFixtures()
-	if _, err := Sync(context.Background(), acct, st); err != nil {
-		t.Fatal(err)
+	srv.Append(largeAttachmentMail(strings.Repeat("S", 2<<20), "huge1@example.net", "ibis"))
+	srv.Append(largeAttachmentMail(strings.Repeat("T", 2<<20), "huge2@example.net", "egret"))
+	srv.Append(bigMail("After both", "after4@example.net", "\r\nplain words about a plover\r\n"))
+	first := true
+	betweenPasses = func() {
+		if first {
+			first = false
+			srv.Expunge(1)
+		}
 	}
-	validity, _, _ := st.SyncPosition(acctID, "INBOX")
-	kept := map[skipKey]bool{}
-	skip := map[skipKey]bool{{"INBOX", validity, 99}: true}
-	if _, err := pass(context.Background(), acct, st, skip, kept); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { betweenPasses = func() {} })
+	var skipped *SkippedError
+	if _, err := Sync(context.Background(), acct, st); !errors.As(err, &skipped) {
+		t.Fatalf("sync error = %v, want a skipped-message note", err)
 	}
-	if len(kept) != 0 {
-		t.Errorf("counted %d placeholders for a message that never existed", len(kept))
+	if skipped.Count != 1 {
+		t.Errorf("reported %d placeholders, want the 1 that exists", skipped.Count)
+	}
+	if convs, _ := st.Conversations("", 10, 0); len(convs) != 2 {
+		t.Errorf("%d conversations, want one placeholder and the later mail", len(convs))
 	}
 }

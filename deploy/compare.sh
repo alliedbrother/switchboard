@@ -8,12 +8,18 @@ OUT=${1:?usage: deploy/compare.sh <out-dir>}; mkdir -p "$OUT"
 source deploy/lib.sh
 register_cleanup
 
-dc up -d --build >/dev/null 2>&1
-SMTP=$(hostport greenmail 3025); IMAP=$(hostport greenmail 3143); DOCKER_HUB="http://$(hostport hub 8443)"
+# Only the mail server runs while the mailbox is seeded and recorded, so neither hub can read (or flag) a
+# message before the baseline is taken; the hubs start after it.
+dc build hub >/dev/null 2>&1
+dc up -d greenmail >/dev/null 2>&1
+SMTP=$(hostport greenmail 3025); IMAP=$(hostport greenmail 3143)
 wait_for "GreenMail" nc -z "${SMTP%:*}" "${SMTP#*:}"
 python3 deploy/seed_mail.py "${SMTP%:*}" "${SMTP#*:}"
 python3 deploy/observe_mail.py "${IMAP%:*}" "${IMAP#*:}" > "$OUT/mailbox-before.txt"
 grep -q '^count 8$' "$OUT/mailbox-before.txt" || { echo "FAIL: the seeded mailbox does not hold 8 messages:" >&2; cat "$OUT/mailbox-before.txt" >&2; exit 1; }
+
+dc up -d hub >/dev/null 2>&1
+DOCKER_HUB="http://$(hostport hub 8443)"
 
 (cd hub && CGO_ENABLED=0 go build -o "$WORK/hub" ./cmd/switchboard-hub)
 NPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')

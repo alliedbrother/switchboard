@@ -59,3 +59,10 @@ func (s *Server) Flags() map[imap.UID][]imap.Flag {
 	}
 	return f
 }
+
+func (s *Server) Expunge(uid imap.UID) {
+	s.t.Helper()
+	if err := s.s.Expunge(uid); err != nil {
+		s.t.Fatal(err)
+	}
+}
