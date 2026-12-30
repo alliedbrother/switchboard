@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -107,24 +108,23 @@ func dial(ctx context.Context, a Account) (*imapclient.Client, *budgetConn, func
 // budgetConn counts what the server sends while a limit is armed and, once it is passed, closes the
 // connection: the only way to stop a server that streams an oversized header, since the client library
 // reads a literal whole.
+//
+// The client's reader goroutine calls Read while the sync goroutine arms and disarms, so the fields are atomic.
 type budgetConn struct {
 	net.Conn
-	limit, read int64
-	tripped     bool
+	limit, read atomic.Int64
+	tripped     atomic.Bool
 }
 
-func (b *budgetConn) arm(limit int64) { b.limit, b.read = limit, 0 }
-func (b *budgetConn) disarm()         { b.limit = 0 }
+func (b *budgetConn) arm(limit int64) { b.read.Store(0); b.limit.Store(limit) }
+func (b *budgetConn) disarm()         { b.limit.Store(0) }
 
 func (b *budgetConn) Read(p []byte) (int, error) {
 	n, err := b.Conn.Read(p)
-	if b.limit > 0 {
-		b.read += int64(n)
-		if b.read > b.limit {
-			b.tripped = true
-			b.Conn.Close()
-			return 0, errMetaTooLarge
-		}
+	if limit := b.limit.Load(); limit > 0 && b.read.Add(int64(n)) > limit {
+		b.tripped.Store(true)
+		b.Conn.Close()
+		return 0, errMetaTooLarge
 	}
 	return n, err
 }
@@ -132,13 +132,26 @@ func (b *budgetConn) Read(p []byte) (int, error) {
 var errMetaTooLarge = errors.New("message metadata exceeds the size limit")
 
 // oversizedError reports a message whose metadata passed maxMeta. Sync skips it on a fresh connection.
-type oversizedError struct {
-	Folder string
-	UID    imap.UID
+type oversizedError struct{ skipKey }
+
+// skipKey names a message by folder, UID validity and UID: a UID means another message once the folder is
+// renumbered, so a skip never carries over a validity change.
+type skipKey struct {
+	Folder        string
+	Validity, UID uint32
 }
 
 func (e *oversizedError) Error() string {
 	return fmt.Sprintf("folder %s uid %d: %v", e.Folder, e.UID, errMetaTooLarge)
+}
+
+// SkippedError is returned after a sync that finished everything else but could not read some messages
+// because their metadata was too large. Each one is stored as a visible placeholder, so the inbox shows that
+// it exists; the error puts the count on the account.
+type SkippedError struct{ Count int }
+
+func (e *SkippedError) Error() string {
+	return fmt.Sprintf("%d message(s) too large to read were kept as placeholders", e.Count)
 }
 
 func hostOf(addr string) string {
@@ -159,26 +172,26 @@ func (e *AuthError) Unwrap() error { return e.Err }
 // reports how many were added. A failing folder stops the sync with its error;
 // its position stays at the last message that was stored.
 func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
-	skip := map[string]map[imap.UID]bool{}
+	skip := map[skipKey]bool{}
 	total := 0
 	for {
 		n, err := pass(ctx, a, st, skip)
 		total += n
 		var big *oversizedError
 		if !errors.As(err, &big) {
+			if err == nil && len(skip) > 0 {
+				err = &SkippedError{Count: len(skip)}
+			}
 			return total, err
 		}
 		// The message is skipped and the sync goes on over a new connection, so one oversized message
 		// never holds back the mail after it.
 		log.Printf("imap %s: skipping %v", a.Name, big)
-		if skip[big.Folder] == nil {
-			skip[big.Folder] = map[imap.UID]bool{}
-		}
-		skip[big.Folder][big.UID] = true
+		skip[big.skipKey] = true
 	}
 }
 
-func pass(ctx context.Context, a Account, st *store.Store, skip map[string]map[imap.UID]bool) (int, error) {
+func pass(ctx context.Context, a Account, st *store.Store, skip map[skipKey]bool) (int, error) {
 	c, bc, detach, err := dial(ctx, a)
 	if err != nil {
 		return 0, fmt.Errorf("connect %s: %w", a.Addr, err)
@@ -200,7 +213,7 @@ func pass(ctx context.Context, a Account, st *store.Store, skip map[string]map[i
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		n, err := syncFolder(ctx, c, bc, a, f, st, skip[f])
+		n, err := syncFolder(ctx, c, bc, a, f, st, skip)
 		total += n
 		if err != nil {
 			return total, fmt.Errorf("folder %s: %w", f, err)
@@ -209,7 +222,7 @@ func pass(ctx context.Context, a Account, st *store.Store, skip map[string]map[i
 	return total, nil
 }
 
-func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Account, folder string, st *store.Store, skip map[imap.UID]bool) (int, error) {
+func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Account, folder string, st *store.Store, skip map[skipKey]bool) (int, error) {
 	sel, err := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
 	if err != nil {
 		return 0, err
@@ -270,11 +283,11 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 		uids = uids[n:]
 		var wanted []imap.UID
 		for _, u := range batch {
-			if !skip[u] {
+			if !skip[skipKey{folder, sel.UIDValidity, uint32(u)}] {
 				wanted = append(wanted, u)
 			}
 		}
-		bufs, err := fetchBodies(c, bc, folder, wanted)
+		bufs, err := fetchBodies(c, bc, folder, sel.UIDValidity, wanted)
 		if err != nil {
 			return fail(err)
 		}
@@ -298,7 +311,23 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 			// A message that cannot be parsed is skipped; a storage failure above is not.
 			maxUID = max(maxUID, uint32(b.UID))
 		}
-		// A skipped message is passed over once the mail before it is stored.
+		// A skipped message is shown as a placeholder, so it stays visible, and passed over once the mail
+		// before it is stored.
+		for _, u := range batch {
+			if skip[skipKey{folder, sel.UIDValidity, uint32(u)}] {
+				ph := store.Message{Account: a.ID, Folder: folder, UIDValidity: sel.UIDValidity, UID: uint32(u), Staged: rebuild,
+					MessageID: fmt.Sprintf("oversized.%d.%d@switchboard.invalid", sel.UIDValidity, u), SentAt: time.Now().UTC(),
+					Subject: "Message too large to read",
+					Body:    "Switchboard could not read this message: its headers are larger than the hub's limit. Open it in your mail app."}
+				ok, err := file(st, ph, nil)
+				if err != nil {
+					return fail(err)
+				}
+				if ok {
+					added++
+				}
+			}
+		}
 		maxUID = max(maxUID, uint32(batch[len(batch)-1]))
 		afterBatch()
 	}
@@ -309,7 +338,7 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 // and a message larger than maxRaw is read as its headers plus its first text part, never as a partial
 // body (some servers, GreenMail among them, answer a partial fetch in a form the client cannot parse)
 // and never with its attachments.
-func fetchBodies(c *imapclient.Client, bc *budgetConn, folder string, uids []imap.UID) ([]*imapclient.FetchMessageBuffer, error) {
+func fetchBodies(c *imapclient.Client, bc *budgetConn, folder string, validity uint32, uids []imap.UID) ([]*imapclient.FetchMessageBuffer, error) {
 	if len(uids) == 0 {
 		return nil, nil
 	}
@@ -344,8 +373,8 @@ func fetchBodies(c *imapclient.Client, bc *budgetConn, folder string, uids []ima
 		switch {
 		case err == nil:
 			out = append(out, b)
-		case bc.tripped:
-			return nil, &oversizedError{Folder: folder, UID: u}
+		case bc.tripped.Load():
+			return nil, &oversizedError{skipKey{folder, validity, uint32(u)}}
 		case errors.As(err, &refusal) && refusal.Code == imap.ResponseCodeNonExistent:
 			// The server says the message is gone: nothing to read, and the rest of the batch goes on.
 			// Any other refusal or a broken connection aborts the sync with the cursor behind the

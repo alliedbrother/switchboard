@@ -227,7 +227,10 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	if err := h.Vault.Set(secretName, req.Password); err != nil {
 		return store.Account{}, errors.Join(err, rollback())
 	}
-	if _, err := h.syncLocked(ctx, a); err != nil {
+	// Placeholders for unreadable large messages do not reject an account whose login worked; the account
+	// keeps the note as its status.
+	var skipped *imapsync.SkippedError
+	if _, err := h.syncLocked(ctx, a); err != nil && !errors.As(err, &skipped) {
 		return store.Account{}, errors.Join(err, rollback())
 	}
 	if err := h.Store.CommitReAdd(id); err != nil {

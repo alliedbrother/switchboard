@@ -616,28 +616,83 @@ func TestARefusalThatLaterClearsLosesNoMail(t *testing.T) {
 	}
 }
 
-// Intent (review finding "imap-large-mail-compatibility"): a large mail whose own header field is bigger
-// than the metadata limit is skipped, observably, without taking the mail after it down, and is not asked
-// for again.
-func TestOversizedMetadataIsBoundedAndLaterMailStillSyncs(t *testing.T) {
+// Intent (review finding "imap-large-mail-compatibility", and the captain's scope choice: an oversized
+// message stays visible with an error): a large mail whose own header field is bigger than the metadata limit
+// is read no further, appears in the inbox as a placeholder, is reported on the sync, and the mail after it
+// still syncs.
+func TestOversizedMetadataIsBoundedAndStaysVisible(t *testing.T) {
 	srv, st, acct, _ := setup(t)
 	srv.Append(largeAttachmentMail(strings.Repeat("S", 2<<20), "huge@example.net", "ibis"))
 	srv.Append(bigMail("After the huge one", "after2@example.net", "\r\nplain words about a plover\r\n"))
 	proxy, sent := countingProxy(t, acct.Addr)
 	acct.Addr = proxy
-	if n := sync(t, acct, st); n != 1 {
-		t.Fatalf("added %d, want only the later mail", n)
+	n, err := Sync(context.Background(), acct, st)
+	var skipped *SkippedError
+	if !errors.As(err, &skipped) || skipped.Count != 1 {
+		t.Fatalf("sync error = %v, want one skipped message", err)
+	}
+	if n != 2 {
+		t.Errorf("added %d, want the placeholder and the later mail", n)
 	}
 	if hits, _ := st.Search("plover", 10); len(hits) != 1 {
 		t.Error("the mail after the oversized one was not stored")
 	}
 	if hits, _ := st.Search("ibis", 10); len(hits) != 0 {
-		t.Error("the oversized message was stored")
+		t.Error("the oversized message's text was stored")
+	}
+	convs, _ := st.Conversations("", 10, 0)
+	var shown bool
+	for _, c := range convs {
+		shown = shown || c.Subject == "Message too large to read"
+	}
+	if !shown {
+		t.Errorf("the oversized message is not visible in the inbox: %+v", convs)
 	}
 	if got := sent.Load(); got > 3<<19 {
 		t.Errorf("server sent %d bytes; the 2 MiB field was read in full", got)
 	}
 	if _, last, _ := st.SyncPosition(acctID, "INBOX"); last != 2 {
 		t.Errorf("cursor at %d, want 2 (past the skipped message)", last)
+	}
+	if again, err := Sync(context.Background(), acct, st); err != nil || again != 0 {
+		t.Errorf("second sync added %d err %v, want nothing", again, err)
+	}
+}
+
+// Intent (review finding "retry-skips-a-different-message"): a skip recorded under one UID validity never
+// applies once the folder has another, because the same UID is then a different message.
+func TestSkipDoesNotCarryOverAUIDValidityChange(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.AppendFixtures()
+	if _, err := Sync(context.Background(), acct, st); err != nil {
+		t.Fatal(err)
+	}
+	validity, _, _ := st.SyncPosition(acctID, "INBOX")
+	if validity == 0 {
+		t.Fatal("no validity recorded")
+	}
+	run := func(v uint32) []store.Conversation {
+		_, st2, a2, _ := setup(t)
+		_ = a2
+		a := acct
+		if _, err := pass(context.Background(), a, st2, map[skipKey]bool{{"INBOX", v, 1}: true}); err != nil {
+			t.Fatal(err)
+		}
+		convs, _ := st2.Conversations("", 20, 0)
+		return convs
+	}
+	hasPlaceholder := func(cs []store.Conversation) bool {
+		for _, c := range cs {
+			if c.Subject == "Message too large to read" {
+				return true
+			}
+		}
+		return false
+	}
+	if hasPlaceholder(run(validity + 7)) {
+		t.Error("a skip from another UID validity replaced a message")
+	}
+	if !hasPlaceholder(run(validity)) {
+		t.Error("a skip for the current UID validity was ignored")
 	}
 }
