@@ -172,15 +172,15 @@ func (e *AuthError) Unwrap() error { return e.Err }
 // reports how many were added. A failing folder stops the sync with its error;
 // its position stays at the last message that was stored.
 func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
-	skip := map[skipKey]bool{}
+	skip, kept := map[skipKey]bool{}, map[skipKey]bool{}
 	total := 0
 	for {
-		n, err := pass(ctx, a, st, skip)
+		n, err := pass(ctx, a, st, skip, kept)
 		total += n
 		var big *oversizedError
 		if !errors.As(err, &big) {
-			if err == nil && len(skip) > 0 {
-				err = &SkippedError{Count: len(skip)}
+			if err == nil && len(kept) > 0 {
+				err = &SkippedError{Count: len(kept)}
 			}
 			return total, err
 		}
@@ -191,7 +191,7 @@ func Sync(ctx context.Context, a Account, st *store.Store) (int, error) {
 	}
 }
 
-func pass(ctx context.Context, a Account, st *store.Store, skip map[skipKey]bool) (int, error) {
+func pass(ctx context.Context, a Account, st *store.Store, skip, kept map[skipKey]bool) (int, error) {
 	c, bc, detach, err := dial(ctx, a)
 	if err != nil {
 		return 0, fmt.Errorf("connect %s: %w", a.Addr, err)
@@ -213,7 +213,7 @@ func pass(ctx context.Context, a Account, st *store.Store, skip map[skipKey]bool
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		n, err := syncFolder(ctx, c, bc, a, f, st, skip)
+		n, err := syncFolder(ctx, c, bc, a, f, st, skip, kept)
 		total += n
 		if err != nil {
 			return total, fmt.Errorf("folder %s: %w", f, err)
@@ -222,7 +222,7 @@ func pass(ctx context.Context, a Account, st *store.Store, skip map[skipKey]bool
 	return total, nil
 }
 
-func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Account, folder string, st *store.Store, skip map[skipKey]bool) (int, error) {
+func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Account, folder string, st *store.Store, skip, kept map[skipKey]bool) (int, error) {
 	sel, err := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
 	if err != nil {
 		return 0, err
@@ -238,6 +238,12 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 		last = 0
 		if err := st.BeginRebuild(a.ID, folder); err != nil {
 			return 0, err
+		}
+		// Placeholders of the old numbering are replaced by the rebuild's own.
+		for k := range kept {
+			if k.Folder == folder {
+				delete(kept, k)
+			}
 		}
 	}
 	finish := func(lastUID uint32) error {
@@ -291,34 +297,18 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 		if err != nil {
 			return fail(err)
 		}
-		sort.Slice(bufs, func(i, j int) bool { return bufs[i].UID < bufs[j].UID })
+		got := map[imap.UID]*imapclient.FetchMessageBuffer{}
 		for _, b := range bufs {
-			var raw []byte
-			if len(b.BodySection) > 0 {
-				raw = b.BodySection[0].Bytes
-			}
-			m, refs, perr := parse(a.ID, folder, sel.UIDValidity, uint32(b.UID), raw)
-			if perr == nil {
-				m.Staged = rebuild
-				ok, err := file(st, m, refs)
-				if err != nil {
-					return fail(err)
-				}
-				if ok {
-					added++
-				}
-			}
-			// A message that cannot be parsed is skipped; a storage failure above is not.
-			maxUID = max(maxUID, uint32(b.UID))
+			got[b.UID] = b
 		}
-		// A skipped message is shown as a placeholder, so it stays visible, and passed over once the mail
-		// before it is stored.
+		// Messages and placeholders are filed in UID order, and the cursor moves with each one, so a failure
+		// at any point leaves every lower UID stored and every higher one for the retry.
 		for _, u := range batch {
-			if skip[skipKey{folder, sel.UIDValidity, uint32(u)}] {
+			if key := (skipKey{folder, sel.UIDValidity, uint32(u)}); skip[key] {
 				ph := store.Message{Account: a.ID, Folder: folder, UIDValidity: sel.UIDValidity, UID: uint32(u), Staged: rebuild,
-					MessageID: fmt.Sprintf("oversized.%d.%d@switchboard.invalid", sel.UIDValidity, u), SentAt: time.Now().UTC(),
+					SentAt:  time.Now().UTC(),
 					Subject: "Message too large to read",
-					Body:    "Switchboard could not read this message: its headers are larger than the hub's limit. Open it in your mail app."}
+					Body:    "Switchboard could not read this message: its metadata is larger than the hub's limit. Open it in your mail app."}
 				ok, err := file(st, ph, nil)
 				if err != nil {
 					return fail(err)
@@ -326,9 +316,27 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 				if ok {
 					added++
 				}
+				kept[key] = true
+			} else if b := got[u]; b != nil {
+				var raw []byte
+				if len(b.BodySection) > 0 {
+					raw = b.BodySection[0].Bytes
+				}
+				m, refs, perr := parse(a.ID, folder, sel.UIDValidity, uint32(b.UID), raw)
+				if perr == nil {
+					m.Staged = rebuild
+					ok, err := file(st, m, refs)
+					if err != nil {
+						return fail(err)
+					}
+					if ok {
+						added++
+					}
+				}
+				// A message that cannot be parsed is skipped; a storage failure above is not.
 			}
+			maxUID = max(maxUID, uint32(u))
 		}
-		maxUID = max(maxUID, uint32(batch[len(batch)-1]))
 		afterBatch()
 	}
 	return added, finish(maxUID)

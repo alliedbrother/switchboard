@@ -675,7 +675,7 @@ func TestSkipDoesNotCarryOverAUIDValidityChange(t *testing.T) {
 		_, st2, a2, _ := setup(t)
 		_ = a2
 		a := acct
-		if _, err := pass(context.Background(), a, st2, map[skipKey]bool{{"INBOX", v, 1}: true}); err != nil {
+		if _, err := pass(context.Background(), a, st2, map[skipKey]bool{{"INBOX", v, 1}: true}, map[skipKey]bool{}); err != nil {
 			t.Fatal(err)
 		}
 		convs, _ := st2.Conversations("", 20, 0)
@@ -694,5 +694,74 @@ func TestSkipDoesNotCarryOverAUIDValidityChange(t *testing.T) {
 	}
 	if !hasPlaceholder(run(validity)) {
 		t.Error("a skip for the current UID validity was ignored")
+	}
+}
+
+// Intent (review finding "imap-placeholder-cursor-order"): messages and placeholders are filed in UID order,
+// so when the placeholder of a low UID cannot be written, a higher UID is not stored past it and the cursor
+// stays behind; once the fault clears, both appear.
+func TestFailedPlaceholderWriteLeavesTheCursorBehindIt(t *testing.T) {
+	srv, st, acct, path := setup(t)
+	srv.Append(largeAttachmentMail(strings.Repeat("S", 2<<20), "huge@example.net", "ibis"))
+	srv.Append(bigMail("After the huge one", "after3@example.net", "\r\nplain words about a plover\r\n"))
+	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER no_placeholder BEFORE INSERT ON messages WHEN NEW.subject='Message too large to read' BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(context.Background(), acct, st); err == nil {
+		t.Fatal("a placeholder that could not be written was reported as success")
+	}
+	if _, last, _ := st.SyncPosition(acctID, "INBOX"); last != 0 {
+		t.Errorf("cursor at %d, want 0: a higher UID was stored past the failed placeholder", last)
+	}
+	raw.Exec(`DROP TRIGGER no_placeholder`)
+	if _, err := Sync(context.Background(), acct, st); err == nil {
+		t.Fatal("expected the skipped-message note")
+	}
+	if hits, _ := st.Search("plover", 10); len(hits) != 1 {
+		t.Error("the later message is missing after the retry")
+	}
+	if convs, _ := st.Conversations("", 10, 0); len(convs) != 2 {
+		t.Errorf("%d conversations after the retry, want the placeholder and the later mail", len(convs))
+	}
+}
+
+// Intent (review finding "imap-placeholder-folder-identity"): oversized messages that share a UID and
+// validity in two folders each keep their own placeholder.
+func TestPlaceholdersInTwoFoldersDoNotCollapse(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	huge := largeAttachmentMail(strings.Repeat("S", 2<<20), "huge@example.net", "ibis")
+	srv.Append(huge)
+	srv.AppendTo("Archive", largeAttachmentMail(strings.Repeat("T", 2<<20), "huge2@example.net", "ibis"))
+	acct.Folders = []string{"INBOX", "Archive"}
+	var skipped *SkippedError
+	if _, err := Sync(context.Background(), acct, st); !errors.As(err, &skipped) || skipped.Count != 2 {
+		t.Fatalf("sync error = %v, want two placeholders", err)
+	}
+	if convs, _ := st.Conversations("", 10, 0); len(convs) != 2 {
+		t.Errorf("%d placeholders visible, want 2", len(convs))
+	}
+}
+
+// Intent (review finding "imap-placeholder-status-and-add-test"): the sync reports only placeholders it
+// actually holds, not a skip that never met its message.
+func TestOnlyRetainedPlaceholdersAreCounted(t *testing.T) {
+	srv, st, acct, _ := setup(t)
+	srv.AppendFixtures()
+	if _, err := Sync(context.Background(), acct, st); err != nil {
+		t.Fatal(err)
+	}
+	validity, _, _ := st.SyncPosition(acctID, "INBOX")
+	kept := map[skipKey]bool{}
+	skip := map[skipKey]bool{{"INBOX", validity, 99}: true}
+	if _, err := pass(context.Background(), acct, st, skip, kept); err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Errorf("counted %d placeholders for a message that never existed", len(kept))
 	}
 }
