@@ -3,6 +3,7 @@ package hub_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/switchboard-app/switchboard/hub/internal/hub"
 	"github.com/switchboard-app/switchboard/hub/internal/secret"
@@ -536,5 +539,57 @@ func TestPendingCleanupIsResolvedBeforeACredentialNameIsReused(t *testing.T) {
 	}
 	if _, ok, _ := h.Vault.Get(name); ok {
 		t.Error("a hub-created credential was kept as if it were the operator's")
+	}
+}
+
+// Intent (review finding "account-removal-credential-cleanup"): when the cleanup record cannot be cleared as
+// a name is reused, the operator's value is never left beside a pending deletion that could remove it; once
+// the record can be cleared the retry finishes and a later secret write survives every drain.
+func TestCleanupRecordFailureAtTheWriteBoundaryNeverArmsADeletion(t *testing.T) {
+	dir := t.TempDir()
+	h := newHubIn(t, dir)
+	fv := &failingVault{Store: h.Vault}
+	h.Vault = fv
+	mail := testmail.Start(t)
+	mail.AppendFixtures()
+	req := hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password}
+	a, err := h.AddAccount(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "imap-" + a.ID
+	fv.fail = true
+	if h.RemoveAccount(a.ID) == nil {
+		t.Fatal("failed deletion was reported as success")
+	}
+	fv.fail = false
+
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER lock_cleanup BEFORE DELETE ON pending_cleanup BEGIN SELECT RAISE(ABORT, 'cleanup record locked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if h.SetSecret(name, "operator-value") == nil {
+		t.Fatal("a secret write went ahead although its pending deletion could not be cleared")
+	}
+	_, present, _ := h.Vault.Get(name)
+	pending, _ := h.Store.PendingCleanups()
+	if present && len(pending) > 0 {
+		t.Fatalf("the operator's value sits beside a pending deletion %v", pending)
+	}
+
+	if _, err := raw.Exec(`DROP TRIGGER lock_cleanup`); err != nil {
+		t.Fatal(err)
+	}
+	h.RemoveAccount("no-such-account")
+	if err := h.SetSecret(name, "operator-value"); err != nil {
+		t.Fatal(err)
+	}
+	h.RemoveAccount("no-such-account")
+	if v, ok, _ := h.Vault.Get(name); !ok || v != "operator-value" {
+		t.Fatalf("a later drain deleted the operator's value: %q present=%v", v, ok)
 	}
 }

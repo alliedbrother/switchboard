@@ -267,14 +267,28 @@ func (h *Hub) SetSecret(name, value string) error {
 		return err
 	}
 	defer unlock()
-	if err := h.Vault.Set(name, value); err != nil {
+	// A name still queued for deletion is finished first: the queued deletion must never be able to remove
+	// the value written here, whichever step fails or stops.
+	pending, err := h.Store.PendingCleanups()
+	if err != nil {
 		return err
 	}
-	return h.Store.CleanupDone(name)
+	for _, n := range pending {
+		if n != name {
+			continue
+		}
+		if err := h.Vault.Delete(name); err != nil {
+			return fmt.Errorf("finishing the pending deletion of credential %q: %w", name, err)
+		}
+		if err := h.Store.CleanupDone(name); err != nil {
+			return fmt.Errorf("clearing the pending deletion of credential %q: %w", name, err)
+		}
+	}
+	return h.Vault.Set(name, value)
 }
 
 // drainCleanups deletes the credentials of removed accounts that the hub created. A failure leaves the name
-// pending, so the next removal, add or start retries it.
+// pending, so the next removal or start retries it; an add or a secret write retries only the name it reuses.
 func (h *Hub) drainCleanups() error {
 	if h.Vault == nil {
 		return nil
@@ -296,7 +310,7 @@ func (h *Hub) drainCleanups() error {
 
 // RemoveAccount waits for a running sync and deletes the mail and cursors. The credential is deleted only
 // when the hub created it (a config-declared one is the operator's); if that deletion fails it stays
-// pending and every later removal retries it.
+// pending and every later removal or start retries it.
 func (h *Hub) RemoveAccount(id string) error {
 	unlock, err := h.lock()
 	if err != nil {
