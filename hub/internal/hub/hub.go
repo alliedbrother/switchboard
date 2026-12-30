@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -188,41 +189,22 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	}
 	defer unlock()
 	id := store.AccountID(req.Addr, req.User)
-	secretName := "imap-" + id
-	// A hub-created entry left by a failed removal is deleted now, so whatever is in the vault after this
-	// point was put there by the operator and is handled as theirs.
-	if err := h.drainCleanups(); err != nil {
+	// The hub writes only an entry that is free: one that exists is the operator's (or another mailbox's)
+	// and is never overwritten, so a second name is tried before the add is refused.
+	secretName, err := h.freeSecretName(id)
+	if err != nil {
 		return store.Account{}, err
-	}
-	if shared, err := h.Store.SecretSharedWith(secretName, id); err != nil {
-		return store.Account{}, err
-	} else if shared {
-		return store.Account{}, ErrInvalid{"another account already uses the credential " + secretName}
 	}
 	a := store.Account{ID: id, Name: req.Name, Kind: "imap", Addr: req.Addr, Security: req.Security, User: req.User,
-		Folders: req.Folders, SecretName: "vault:imap-" + id}
+		Folders: req.Folders, SecretName: "vault:" + secretName}
 	if err := h.Store.AddAccount(a); err != nil {
 		return store.Account{}, err
 	}
-	// An entry that is already there is the operator's: the hub does not take it over, and a rejected login
-	// puts the operator's value back instead of deleting it.
-	prev, had, err := h.Vault.Get(secretName)
-	if err != nil {
-		h.Store.RemoveAccount(id, false)
-		return store.Account{}, err
-	}
 	rollback := func() error {
-		errs := []error{h.Store.RemoveAccount(id, false)}
-		if had {
-			errs = append(errs, h.Vault.Set(secretName, prev))
-		}
-		return errors.Join(append(errs, h.drainCleanups())...)
+		return errors.Join(h.Store.RemoveAccount(id, false), h.drainCleanups())
 	}
-	if !had {
-		if err := h.Store.OwnSecret(secretName); err != nil {
-			rollback()
-			return store.Account{}, err
-		}
+	if err := h.Store.OwnSecret(secretName); err != nil {
+		return store.Account{}, errors.Join(err, rollback())
 	}
 	if err := h.Vault.Set(secretName, req.Password); err != nil {
 		return store.Account{}, errors.Join(err, rollback())
@@ -240,9 +222,42 @@ func (h *Hub) AddAccount(ctx context.Context, req AddAccountRequest) (store.Acco
 	return got, err
 }
 
-// SetSecret stores a credential an operator provides. The write happens under the lifecycle lock, and any
-// cleanup still pending for the name is dropped first: the value is now the operator's, so a retry of an
-// earlier removal must not delete it.
+// freeSecretName picks the vault entry for an added account: imap-<id>, or imap-<id>-app when that name is
+// taken. A hub-created leftover of a failed removal is deleted first, but only the candidate's own, so an
+// unrelated failed deletion never blocks an add.
+func (h *Hub) freeSecretName(id string) (string, error) {
+	for _, name := range []string{"imap-" + id, "imap-" + id + "-app"} {
+		pending, err := h.Store.PendingCleanups()
+		if err != nil {
+			return "", err
+		}
+		if slices.Contains(pending, name) {
+			if err := h.Vault.Delete(name); err != nil {
+				return "", fmt.Errorf("deleting credential %q: %w", name, err)
+			}
+			if err := h.Store.CleanupDone(name); err != nil {
+				return "", err
+			}
+		}
+		shared, err := h.Store.SecretSharedWith(name, "")
+		if err != nil {
+			return "", err
+		}
+		_, present, err := h.Vault.Get(name)
+		if err != nil {
+			return "", err
+		}
+		if !shared && !present {
+			return name, nil
+		}
+	}
+	return "", ErrInvalid{"the credential names for this mailbox are already in use"}
+}
+
+// SetSecret stores a credential an operator provides. The write happens under the lifecycle lock; a cleanup
+// still pending for the name is dropped only after the write succeeded, since the value is then the operator's
+// and a retry of an earlier removal must not delete it, while a failed write leaves the old entry's cleanup in
+// place.
 func (h *Hub) SetSecret(name, value string) error {
 	if h.Vault == nil {
 		return ErrInvalid{"secrets need the vault"}
@@ -252,10 +267,10 @@ func (h *Hub) SetSecret(name, value string) error {
 		return err
 	}
 	defer unlock()
-	if err := h.Store.CleanupDone(name); err != nil {
+	if err := h.Vault.Set(name, value); err != nil {
 		return err
 	}
-	return h.Vault.Set(name, value)
+	return h.Store.CleanupDone(name)
 }
 
 // drainCleanups deletes the credentials of removed accounts that the hub created. A failure leaves the name

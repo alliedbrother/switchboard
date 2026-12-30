@@ -1,12 +1,15 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -366,26 +369,121 @@ func TestFailedCredentialDeletionIsRetried(t *testing.T) {
 	}
 }
 
-// Intent (review finding "seeded-account-lifecycle"): adding an account from the app never overwrites a
-// credential another configured mailbox names.
-func TestAddRefusesACredentialAnotherAccountNames(t *testing.T) {
+// Intent (review findings "seeded-account-lifecycle"): adding an account from the app never overwrites a
+// credential that already exists, whether another configured mailbox names it or an operator left it unshared;
+// the app's password goes in a separate hub-owned entry, and removing the account deletes only that one.
+func TestAddNeverOverwritesAnExistingCredential(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		h := newHub(t)
+		mail := testmail.Start(t)
+		mail.AppendFixtures()
+		id := store.AccountID(mail.Addr, testmail.User)
+		h.Vault.Set("imap-"+id, "theirs")
+		if shared {
+			if err := h.Store.AddAccount(store.Account{ID: "other", Name: "other", Kind: "imap", Addr: "other:143", Security: "none", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:imap-" + id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password})
+		if err != nil {
+			t.Fatalf("shared=%v: %v", shared, err)
+		}
+		if v, _, _ := h.Vault.Get("imap-" + id); v != "theirs" {
+			t.Errorf("shared=%v: the existing credential is now %q", shared, v)
+		}
+		if v, ok, _ := h.Vault.Get("imap-" + id + "-app"); !ok || v != testmail.Password {
+			t.Errorf("shared=%v: the app's password was not stored in its own entry", shared)
+		}
+		if err := h.RemoveAccount(a.ID); err != nil {
+			t.Fatal(err)
+		}
+		if v, _, _ := h.Vault.Get("imap-" + id); v != "theirs" {
+			t.Errorf("shared=%v: removal changed the existing credential: %q", shared, v)
+		}
+		if _, ok, _ := h.Vault.Get("imap-" + id + "-app"); ok {
+			t.Errorf("shared=%v: the hub-owned entry survived removal", shared)
+		}
+	}
+}
+
+// failingSet fails writes of one name while fail is set.
+type failingSet struct {
+	secret.Store
+	fail bool
+}
+
+func (f *failingSet) Set(n, v string) error {
+	if f.fail {
+		return errors.New("empty values are refused")
+	}
+	return f.Store.Set(n, v)
+}
+
+// Intent (review finding "account-removal-credential-cleanup"): a rejected replacement write leaves the
+// removed account's cleanup in place, so its password is still deleted by the retry.
+func TestRejectedSecretWriteKeepsThePendingCleanup(t *testing.T) {
 	h := newHub(t)
+	fv := &failingVault{Store: h.Vault}
+	h.Vault = fv
 	mail := testmail.Start(t)
 	mail.AppendFixtures()
-	id := store.AccountID(mail.Addr, testmail.User)
-	h.Vault.Set("imap-"+id, "theirs")
-	if err := h.Store.AddAccount(store.Account{ID: "other", Name: "other", Kind: "imap", Addr: "other:143", Security: "none", User: "u", Folders: []string{"INBOX"}, SecretName: "vault:imap-" + id}); err != nil {
+	a, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password})
-	if err == nil {
-		t.Fatal("the add overwrote a credential another account uses")
+	name := "imap-" + a.ID
+	fv.fail = true
+	h.RemoveAccount(a.ID)
+	fv.fail = false
+	fs := &failingSet{Store: fv, fail: true}
+	h.Vault = fs
+	if h.SetSecret(name, "") == nil {
+		t.Fatal("the rejected write was reported as success")
 	}
-	if v, _, _ := h.Vault.Get("imap-" + id); v != "theirs" {
-		t.Errorf("the other account's credential is now %q", v)
+	fs.fail = false
+	h.RemoveAccount("no-such-account")
+	if _, ok, _ := h.Vault.Get(name); ok {
+		t.Error("the removed account's password has no owner and was never deleted")
 	}
-	if _, ok, _ := h.Store.Account(id); ok {
-		t.Error("the refused account was kept")
+}
+
+// Intent (review finding "account-removal-credential-cleanup"): an unrelated credential whose deletion keeps
+// failing does not stop a different mailbox from being added.
+func TestUnrelatedFailedCleanupDoesNotBlockAnAdd(t *testing.T) {
+	h := newHub(t)
+	fv := &failingVault{Store: h.Vault}
+	h.Vault = fv
+	first := testmail.Start(t)
+	first.AppendFixtures()
+	a, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "first", Addr: first.Addr, Security: "none", User: testmail.User, Password: testmail.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv.fail = true
+	h.RemoveAccount(a.ID)
+	second := testmail.Start(t)
+	second.AppendFixtures()
+	if _, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "second", Addr: second.Addr, Security: "none", User: testmail.User, Password: testmail.Password}); err != nil {
+		t.Fatalf("an unrelated failed deletion blocked the add: %v", err)
+	}
+}
+
+// Intent (review finding "imap-placeholder-status-and-add-test"): a first login that works but meets a
+// message too large to read is added, not rolled back, and its status carries the note.
+func TestAddKeepsAnAccountWhoseMailHasAnOversizedMessage(t *testing.T) {
+	h := newHub(t)
+	mail := testmail.Start(t)
+	pad := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("PADDING"), 200000))
+	mail.Append([]byte("From: a@example.net\r\nSubject: " + strings.Repeat("S", 2<<20) + "\r\nMessage-ID: <huge@x>\r\nDate: Mon, 14 Dec 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\nibis\r\n--XX\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\n" + pad + "\r\n--XX--\r\n"))
+	a, err := h.AddAccount(context.Background(), hub.AddAccountRequest{Name: "mail", Addr: mail.Addr, Security: "none", User: testmail.User, Password: testmail.Password})
+	if err != nil {
+		t.Fatalf("the account was rejected: %v", err)
+	}
+	if !strings.Contains(a.LastError, "too large to read") {
+		t.Errorf("status = %q, want the placeholder note", a.LastError)
+	}
+	if convs, _ := h.Store.Conversations("", 10, 0); len(convs) != 1 {
+		t.Errorf("%d conversations, want the placeholder", len(convs))
 	}
 }
 
