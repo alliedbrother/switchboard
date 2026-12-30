@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +13,9 @@ import (
 
 // Intent (review finding "mac-hub-keychain-scenario"): the macOS store works against the real `security` tool
 // and OS storage. It runs only when SWITCHBOARD_SCRATCH_KEYCHAIN=1 and only against a scratch keychain file in
-// the test's own folder. The guarantee comes from the runner below, not from HOME: it refuses, before any
-// process starts, a `security` call that does not name the scratch file, so a regression that drops the file
+// the test's own folder. The guarantee comes from the runner below, not from HOME: it allows only the exact
+// command shapes the test and the store use, each ending in the scratch file as its single target, and
+// refuses anything else before a process starts, so a regression that drops the file
 // target fails the test instead of reaching the login keychain. Real denied access stays covered by the
 // stand-in tool tests; this check does not touch the normal search-list path.
 func TestKeychainAgainstAScratchKeychain(t *testing.T) {
@@ -24,19 +26,7 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 	t.Setenv("HOME", home)
 	file := filepath.Join(home, "scratch.keychain-db")
 
-	pinned := func(stdin string, args []string) bool {
-		if len(args) > 0 && args[0] == "-i" {
-			// Every command line of the batch must end with the scratch file, not merely mention it.
-			lines := strings.Split(strings.TrimSpace(stdin), "\n")
-			for _, l := range lines {
-				if !strings.HasSuffix(l, ` "`+file+`"`) {
-					return false
-				}
-			}
-			return len(lines) > 0 && lines[0] != ""
-		}
-		return len(args) > 0 && args[len(args)-1] == file
-	}
+	pinned := func(stdin string, args []string) bool { return scratchShape(file, stdin, args) }
 	run := func(stdin string, args ...string) (string, int, error) {
 		if !pinned(stdin, args) {
 			t.Errorf("refused an unpinned security call: %v", args[:1])
@@ -65,7 +55,7 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 		}
 	})
 	setup("unlock-keychain", "-p", "scratch-pass", file)
-	setup("set-keychain-settings", file) // no auto-lock, so the test never waits on a prompt
+	setup("set-keychain-settings", file) // no auto-lock timeout; access prompts are not suppressed by this
 
 	open := func() *Keychain {
 		return &Keychain{Service: "switchboard-hub.scratchtest", Run: run, File: file}
@@ -106,5 +96,88 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 	}
 	if err := k.Delete("imap-a1"); err != nil {
 		t.Errorf("deleting an absent item: %v", err)
+	}
+}
+
+var (
+	itemName   = `[A-Za-z0-9._-]{1,128}`
+	readShape  = regexp.MustCompile(`^find-generic-password -s ` + itemName + ` -a ` + itemName + ` -w (\S+)$`)
+	delShape   = regexp.MustCompile(`^delete-generic-password -s ` + itemName + ` -a ` + itemName + ` (\S+)$`)
+	writeShape = regexp.MustCompile(`^add-generic-password -U -s "` + itemName + `" -a "` + itemName + `" -w "[0-9a-f]*" "([^"\s]+)"$`)
+)
+
+// scratchShape allows exactly: create/unlock with a password, settings, delete-keychain, one read, one delete,
+// and one interactive write, every one naming only the scratch file as its keychain.
+func scratchShape(file, stdin string, args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "-i" {
+		lines := strings.Split(strings.TrimSuffix(stdin, "\n"), "\n")
+		m := writeShape.FindStringSubmatch(lines[0])
+		return len(args) == 1 && len(lines) == 1 && m != nil && m[1] == file
+	}
+	if stdin != "" {
+		return false
+	}
+	switch args[0] {
+	case "create-keychain", "unlock-keychain":
+		return len(args) == 4 && args[1] == "-p" && args[3] == file
+	case "set-keychain-settings", "delete-keychain":
+		return len(args) == 2 && args[1] == file
+	case "find-generic-password":
+		m := readShape.FindStringSubmatch(strings.Join(args, " "))
+		return len(args) == 7 && m != nil && m[1] == file
+	case "delete-generic-password":
+		m := delShape.FindStringSubmatch(strings.Join(args, " "))
+		return len(args) == 6 && m != nil && m[1] == file
+	}
+	return false
+}
+
+// Intent (review finding "scratch-keychain-execution-boundary"): the runner's allowlist accepts only the
+// shapes the scratch check needs and rejects every other command or second target, so a regression cannot
+// send an operation to a keychain other than the scratch file. It needs no keychain: it runs on every change.
+func TestScratchRunnerAllowsOnlyTheScratchShapes(t *testing.T) {
+	f := "/scratch/s.keychain-db"
+	ok := []struct {
+		stdin string
+		args  []string
+	}{
+		{"", []string{"create-keychain", "-p", "pw", f}},
+		{"", []string{"unlock-keychain", "-p", "pw", f}},
+		{"", []string{"set-keychain-settings", f}},
+		{"", []string{"delete-keychain", f}},
+		{"", []string{"find-generic-password", "-s", "svc.x", "-a", "imap-a1", "-w", f}},
+		{"", []string{"delete-generic-password", "-s", "svc.x", "-a", "imap-a1", f}},
+		{`add-generic-password -U -s "svc.x" -a "imap-a1" -w "00ff" "` + f + `"` + "\n", []string{"-i"}},
+	}
+	for _, c := range ok {
+		if !scratchShape(f, c.stdin, c.args) {
+			t.Errorf("rejected an allowed shape %v %q", c.args, c.stdin)
+		}
+	}
+	bad := []struct {
+		stdin string
+		args  []string
+	}{
+		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w"}},                                  // no file: search list
+		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain", f}},            // second keychain
+		{"", []string{"find-generic-password", "-D", "x", "-s", "svc", "-a", "n", "-w", f}},                    // extra option
+		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain"}},               // another file
+		{"", []string{"list-keychains", "-d", "user", "-s", f}},                                                // changes the search list
+		{"", []string{"default-keychain", "-s", f}},                                                            // changes the default
+		{"", []string{"delete-keychain", "/Users/x/Library/Keychains/login.keychain-db"}},                      // another file
+		{"", []string{"create-keychain", "-p", "pw", "/other.keychain"}},                                       // another file
+		{`add-generic-password -U -s "svc" -a "n" -w "00" ` + "\n", []string{"-i"}},                            // no file
+		{`add-generic-password -U -s "svc" -a "n" -w "00" "` + f + `"` + "\nlist-keychains\n", []string{"-i"}}, // second line
+		{`add-generic-password -U -s "svc" -a "n" -w "00" "/other" "` + f + `"` + "\n", []string{"-i"}},        // extra operand
+		{`delete-keychain ` + "\n", []string{"-i"}},
+		{"", nil},
+	}
+	for _, c := range bad {
+		if scratchShape(f, c.stdin, c.args) {
+			t.Errorf("accepted a shape outside the allowlist: %v %q", c.args, c.stdin)
+		}
 	}
 }
