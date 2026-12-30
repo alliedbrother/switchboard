@@ -14,11 +14,11 @@ import (
 // Intent (review finding "mac-hub-keychain-scenario"): the macOS store works against the real `security` tool
 // and OS storage. It runs only when SWITCHBOARD_SCRATCH_KEYCHAIN=1 and only against a scratch keychain file in
 // the test's own folder. The guarantee comes from the runner below, not from HOME: it allows only the exact
-// command shapes the test and the store use, each ending in the scratch file as its single target, and
-// refuses anything else before a process starts, so a regression that drops the file
-// target fails the test instead of reaching the login keychain. It never calls a search-list command
-// (delete-keychain is refused; the file is removed with os.Remove). Real denied access stays covered by the
-// stand-in tool tests.
+// item-command shapes the store uses, each ending in the scratch file as its single target, and refuses
+// anything else before a process starts. The file is created with SecKeychainCreate, which does not register
+// it in the user's keychain search list as `security create-keychain` does, and removed with os.Remove, since
+// `security delete-keychain` edits that list. The check calls no search-list command and reads nothing from
+// that list. Real denied access stays covered by the stand-in tool tests.
 func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 	if os.Getenv("SWITCHBOARD_SCRATCH_KEYCHAIN") != "1" {
 		t.Skip("set SWITCHBOARD_SCRATCH_KEYCHAIN=1 on a Mac to run against a scratch keychain")
@@ -43,12 +43,9 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 		}
 		return string(out), 0, err
 	}
-	setup := func(args ...string) {
-		if _, exit, err := run("", args...); err != nil || exit != 0 {
-			t.Fatalf("security %s: exit %d err %v", args[0], exit, err)
-		}
+	if out, err := exec.Command("python3", "-I", "-c", createScratchKeychain, file).CombinedOutput(); err != nil {
+		t.Fatalf("creating the scratch keychain file: %v: %s", err, out)
 	}
-	setup("create-keychain", "-p", "scratch-pass", file)
 	t.Cleanup(func() {
 		// security delete-keychain also edits the user's keychain search list, so the file is removed directly.
 		os.Remove(file)
@@ -56,8 +53,6 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 			t.Errorf("scratch keychain was not removed: %v", err)
 		}
 	})
-	setup("unlock-keychain", "-p", "scratch-pass", file)
-	setup("set-keychain-settings", file) // no auto-lock timeout; access prompts are not suppressed by this
 
 	open := func() *Keychain {
 		return &Keychain{Service: "switchboard-hub.scratchtest", Run: run, File: file}
@@ -108,7 +103,18 @@ var (
 	writeShape = regexp.MustCompile(`^add-generic-password -U -s "` + itemName + `" -a "` + itemName + `" -w "[0-9a-f]*" "([^"\s]+)"$`)
 )
 
-// scratchShape allows exactly: create/unlock with a password, settings, one read, one delete,
+// createScratchKeychain makes one keychain file at argv[1] through the Security framework. Unlike the
+// create-keychain command it does not add the file to the user's search list.
+const createScratchKeychain = `
+import ctypes, sys
+sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+sec.SecKeychainCreate.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+kc = ctypes.c_void_p()
+pw = b"scratch-pass"
+sys.exit(1 if sec.SecKeychainCreate(sys.argv[1].encode(), len(pw), pw, False, None, ctypes.byref(kc)) else 0)
+`
+
+// scratchShape allows exactly: one read, one delete,
 // and one interactive write, every one naming only the scratch file as its keychain.
 func scratchShape(file, stdin string, args []string) bool {
 	if len(args) == 0 {
@@ -123,10 +129,6 @@ func scratchShape(file, stdin string, args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "create-keychain", "unlock-keychain":
-		return len(args) == 4 && args[1] == "-p" && args[3] == file
-	case "set-keychain-settings":
-		return len(args) == 2 && args[1] == file
 	case "find-generic-password":
 		m := readShape.FindStringSubmatch(strings.Join(args, " "))
 		return len(args) == 7 && m != nil && m[1] == file
@@ -146,9 +148,6 @@ func TestScratchRunnerAllowsOnlyTheScratchShapes(t *testing.T) {
 		stdin string
 		args  []string
 	}{
-		{"", []string{"create-keychain", "-p", "pw", f}},
-		{"", []string{"unlock-keychain", "-p", "pw", f}},
-		{"", []string{"set-keychain-settings", f}},
 		{"", []string{"find-generic-password", "-s", "svc.x", "-a", "imap-a1", "-w", f}},
 		{"", []string{"delete-generic-password", "-s", "svc.x", "-a", "imap-a1", f}},
 		{`add-generic-password -U -s "svc.x" -a "imap-a1" -w "00ff" "` + f + `"` + "\n", []string{"-i"}},
@@ -162,13 +161,15 @@ func TestScratchRunnerAllowsOnlyTheScratchShapes(t *testing.T) {
 		stdin string
 		args  []string
 	}{
-		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w"}},                                  // no file: search list
-		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain", f}},            // second keychain
-		{"", []string{"find-generic-password", "-D", "x", "-s", "svc", "-a", "n", "-w", f}},                    // extra option
-		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain"}},               // another file
-		{"", []string{"list-keychains", "-d", "user", "-s", f}},                                                // changes the search list
-		{"", []string{"default-keychain", "-s", f}},                                                            // changes the default
-		{"", []string{"delete-keychain", f}},                                                                   // edits the search list
+		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w"}},                       // no file: search list
+		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain", f}}, // second keychain
+		{"", []string{"find-generic-password", "-D", "x", "-s", "svc", "-a", "n", "-w", f}},         // extra option
+		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain"}},    // another file
+		{"", []string{"list-keychains", "-d", "user", "-s", f}},                                     // changes the search list
+		{"", []string{"default-keychain", "-s", f}},                                                 // changes the default
+		{"", []string{"delete-keychain", f}},                                                        // edits the search list
+		{"", []string{"create-keychain", "-p", "pw", f}},                                            // registers with the search list
+		{"", []string{"unlock-keychain", "-p", "pw", f}},
 		{"", []string{"create-keychain", "-p", "pw", "/other.keychain"}},                                       // another file
 		{`add-generic-password -U -s "svc" -a "n" -w "00" ` + "\n", []string{"-i"}},                            // no file
 		{`add-generic-password -U -s "svc" -a "n" -w "00" "` + f + `"` + "\nlist-keychains\n", []string{"-i"}}, // second line
