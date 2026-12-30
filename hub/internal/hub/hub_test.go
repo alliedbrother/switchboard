@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -422,9 +423,9 @@ func (f *failingSet) Set(n, v string) error {
 	return f.Store.Set(n, v)
 }
 
-// Intent (review finding "account-removal-credential-cleanup"): a rejected replacement write leaves the
-// removed account's cleanup in place, so its password is still deleted by the retry.
-func TestRejectedSecretWriteKeepsThePendingCleanup(t *testing.T) {
+// Intent (review finding "account-removal-credential-cleanup"): a rejected replacement write leaves no
+// removed account's password behind, because its pending deletion is carried out before the write.
+func TestRejectedSecretWriteLeavesNoStrandedPassword(t *testing.T) {
 	h := newHub(t)
 	fv := &failingVault{Store: h.Vault}
 	h.Vault = fv
@@ -445,8 +446,8 @@ func TestRejectedSecretWriteKeepsThePendingCleanup(t *testing.T) {
 	}
 	fs.fail = false
 	h.RemoveAccount("no-such-account")
-	if _, ok, _ := h.Vault.Get(name); ok {
-		t.Error("the removed account's password has no owner and was never deleted")
+	if _, ok, err := h.Vault.Get(name); err != nil || ok {
+		t.Errorf("the removed account's password has no owner and was never deleted: present=%v err=%v", ok, err)
 	}
 }
 
@@ -575,20 +576,26 @@ func TestCleanupRecordFailureAtTheWriteBoundaryNeverArmsADeletion(t *testing.T) 
 	if h.SetSecret(name, "operator-value") == nil {
 		t.Fatal("a secret write went ahead although its pending deletion could not be cleared")
 	}
-	_, present, _ := h.Vault.Get(name)
-	pending, _ := h.Store.PendingCleanups()
-	if present && len(pending) > 0 {
-		t.Fatalf("the operator's value sits beside a pending deletion %v", pending)
+	if v, present, err := h.Vault.Get(name); err != nil || present {
+		t.Fatalf("the replacement was installed beside a pending deletion: %q present=%v err=%v", v, present, err)
+	}
+	pending, err := h.Store.PendingCleanups()
+	if err != nil || !slices.Contains(pending, name) {
+		t.Fatalf("the cleanup record for %q is gone: %v err=%v", name, pending, err)
 	}
 
 	if _, err := raw.Exec(`DROP TRIGGER lock_cleanup`); err != nil {
 		t.Fatal(err)
 	}
-	h.RemoveAccount("no-such-account")
+	if err := h.RemoveAccount("no-such-account"); err != nil {
+		t.Fatalf("the retried cleanup failed: %v", err)
+	}
 	if err := h.SetSecret(name, "operator-value"); err != nil {
 		t.Fatal(err)
 	}
-	h.RemoveAccount("no-such-account")
+	if err := h.RemoveAccount("no-such-account"); err != nil {
+		t.Fatal(err)
+	}
 	if v, ok, _ := h.Vault.Get(name); !ok || v != "operator-value" {
 		t.Fatalf("a later drain deleted the operator's value: %q present=%v", v, ok)
 	}

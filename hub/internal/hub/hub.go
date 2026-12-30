@@ -254,10 +254,10 @@ func (h *Hub) freeSecretName(id string) (string, error) {
 	return "", ErrInvalid{"the credential names for this mailbox are already in use"}
 }
 
-// SetSecret stores a credential an operator provides. The write happens under the lifecycle lock; a cleanup
-// still pending for the name is dropped only after the write succeeded, since the value is then the operator's
-// and a retry of an earlier removal must not delete it, while a failed write leaves the old entry's cleanup in
-// place.
+// SetSecret stores a credential an operator provides, under the lifecycle lock. A deletion still pending for
+// the name is carried out and its record cleared first, so no retry can delete the new value; if either step
+// fails the write is refused, and a rejected write afterwards leaves the name empty, never holding the old
+// account's password.
 func (h *Hub) SetSecret(name, value string) error {
 	if h.Vault == nil {
 		return ErrInvalid{"secrets need the vault"}
