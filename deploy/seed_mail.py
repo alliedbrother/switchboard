@@ -8,10 +8,12 @@ host, port = (sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"), int(sys.argv[2
 
 
 def send(raw):
+    # local_hostname is given because smtplib otherwise reverse-resolves this machine's name, which can hang
+    # for minutes on a network with a slow resolver.
     # Docker accepts the TCP connection before GreenMail has started, so retry.
     for attempt in range(30):
         try:
-            with smtplib.SMTP(host, port, timeout=10) as s:
+            with smtplib.SMTP(host, port, timeout=10, local_hostname="localhost") as s:
                 s.sendmail("sender@example.net", ["sai@example.org"], raw)
             return
         except (smtplib.SMTPException, OSError):
