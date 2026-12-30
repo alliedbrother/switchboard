@@ -11,12 +11,10 @@ import Testing
 
 @MainActor @Suite(.serialized) struct ScreenTests {
     func host<V: View>(_ view: V, size: CGSize = CGSize(width: 900, height: 700)) async throws -> (NSWindow, NSHostingView<V>) {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        _ = NSApplication.shared
         let host = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
-        window.orderFrontRegardless()
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(300))
         return (window, host)
