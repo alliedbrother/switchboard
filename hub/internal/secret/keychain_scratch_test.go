@@ -16,8 +16,9 @@ import (
 // the test's own folder. The guarantee comes from the runner below, not from HOME: it allows only the exact
 // command shapes the test and the store use, each ending in the scratch file as its single target, and
 // refuses anything else before a process starts, so a regression that drops the file
-// target fails the test instead of reaching the login keychain. Real denied access stays covered by the
-// stand-in tool tests; this check does not touch the normal search-list path.
+// target fails the test instead of reaching the login keychain. It never calls a search-list command
+// (delete-keychain is refused; the file is removed with os.Remove). Real denied access stays covered by the
+// stand-in tool tests.
 func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 	if os.Getenv("SWITCHBOARD_SCRATCH_KEYCHAIN") != "1" {
 		t.Skip("set SWITCHBOARD_SCRATCH_KEYCHAIN=1 on a Mac to run against a scratch keychain")
@@ -49,7 +50,8 @@ func TestKeychainAgainstAScratchKeychain(t *testing.T) {
 	}
 	setup("create-keychain", "-p", "scratch-pass", file)
 	t.Cleanup(func() {
-		run("", "delete-keychain", file)
+		// security delete-keychain also edits the user's keychain search list, so the file is removed directly.
+		os.Remove(file)
 		if _, err := os.Stat(file); !os.IsNotExist(err) {
 			t.Errorf("scratch keychain was not removed: %v", err)
 		}
@@ -106,7 +108,7 @@ var (
 	writeShape = regexp.MustCompile(`^add-generic-password -U -s "` + itemName + `" -a "` + itemName + `" -w "[0-9a-f]*" "([^"\s]+)"$`)
 )
 
-// scratchShape allows exactly: create/unlock with a password, settings, delete-keychain, one read, one delete,
+// scratchShape allows exactly: create/unlock with a password, settings, one read, one delete,
 // and one interactive write, every one naming only the scratch file as its keychain.
 func scratchShape(file, stdin string, args []string) bool {
 	if len(args) == 0 {
@@ -123,7 +125,7 @@ func scratchShape(file, stdin string, args []string) bool {
 	switch args[0] {
 	case "create-keychain", "unlock-keychain":
 		return len(args) == 4 && args[1] == "-p" && args[3] == file
-	case "set-keychain-settings", "delete-keychain":
+	case "set-keychain-settings":
 		return len(args) == 2 && args[1] == file
 	case "find-generic-password":
 		m := readShape.FindStringSubmatch(strings.Join(args, " "))
@@ -147,7 +149,6 @@ func TestScratchRunnerAllowsOnlyTheScratchShapes(t *testing.T) {
 		{"", []string{"create-keychain", "-p", "pw", f}},
 		{"", []string{"unlock-keychain", "-p", "pw", f}},
 		{"", []string{"set-keychain-settings", f}},
-		{"", []string{"delete-keychain", f}},
 		{"", []string{"find-generic-password", "-s", "svc.x", "-a", "imap-a1", "-w", f}},
 		{"", []string{"delete-generic-password", "-s", "svc.x", "-a", "imap-a1", f}},
 		{`add-generic-password -U -s "svc.x" -a "imap-a1" -w "00ff" "` + f + `"` + "\n", []string{"-i"}},
@@ -167,7 +168,7 @@ func TestScratchRunnerAllowsOnlyTheScratchShapes(t *testing.T) {
 		{"", []string{"find-generic-password", "-s", "svc", "-a", "n", "-w", "/other.keychain"}},               // another file
 		{"", []string{"list-keychains", "-d", "user", "-s", f}},                                                // changes the search list
 		{"", []string{"default-keychain", "-s", f}},                                                            // changes the default
-		{"", []string{"delete-keychain", "/Users/x/Library/Keychains/login.keychain-db"}},                      // another file
+		{"", []string{"delete-keychain", f}},                                                                   // edits the search list
 		{"", []string{"create-keychain", "-p", "pw", "/other.keychain"}},                                       // another file
 		{`add-generic-password -U -s "svc" -a "n" -w "00" ` + "\n", []string{"-i"}},                            // no file
 		{`add-generic-password -U -s "svc" -a "n" -w "00" "` + f + `"` + "\nlist-keychains\n", []string{"-i"}}, // second line
