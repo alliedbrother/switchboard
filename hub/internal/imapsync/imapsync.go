@@ -305,10 +305,7 @@ func syncFolder(ctx context.Context, c *imapclient.Client, bc *budgetConn, a Acc
 		// at any point leaves every lower UID stored and every higher one for the retry.
 		for _, u := range batch {
 			if key := (skipKey{folder, sel.UIDValidity, uint32(u)}); skip[key] {
-				ph := store.Message{Account: a.ID, Folder: folder, UIDValidity: sel.UIDValidity, UID: uint32(u), Staged: rebuild,
-					SentAt:  time.Now().UTC(),
-					Subject: "Message too large to read",
-					Body:    "Switchboard could not read this message: its metadata is larger than the hub's limit. Open it in your mail app."}
+				ph := placeholder(a.ID, folder, sel.UIDValidity, uint32(u), rebuild)
 				ok, err := file(st, ph, nil)
 				if err != nil {
 					return fail(err)
@@ -641,4 +638,13 @@ func ids(v string) []string {
 		}
 	}
 	return out
+}
+
+// placeholder stands in for a message whose metadata was too large to read. It has no Message-ID, so the
+// store's folder, validity and UID identity keeps one per message, even across folders that share numbers.
+func placeholder(account, folder string, validity, uid uint32, staged bool) store.Message {
+	return store.Message{Account: account, Folder: folder, UIDValidity: validity, UID: uid, Staged: staged,
+		SentAt:  time.Now().UTC(),
+		Subject: "Message too large to read",
+		Body:    "Switchboard could not read this message: its metadata is larger than the hub's limit. Open it in your mail app."}
 }

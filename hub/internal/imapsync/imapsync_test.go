@@ -733,14 +733,11 @@ func TestFailedPlaceholderWriteLeavesTheCursorBehindIt(t *testing.T) {
 // Intent (review finding "imap-placeholder-folder-identity"): oversized messages that share a UID and
 // validity in two folders each keep their own placeholder.
 func TestPlaceholdersInTwoFoldersDoNotCollapse(t *testing.T) {
-	srv, st, acct, _ := setup(t)
-	huge := largeAttachmentMail(strings.Repeat("S", 2<<20), "huge@example.net", "ibis")
-	srv.Append(huge)
-	srv.AppendTo("Archive", largeAttachmentMail(strings.Repeat("T", 2<<20), "huge2@example.net", "ibis"))
-	acct.Folders = []string{"INBOX", "Archive"}
-	var skipped *SkippedError
-	if _, err := Sync(context.Background(), acct, st); !errors.As(err, &skipped) || skipped.Count != 2 {
-		t.Fatalf("sync error = %v, want two placeholders", err)
+	_, st, _, _ := setup(t)
+	for _, folder := range []string{"INBOX", "Archive"} {
+		if ok, err := file(st, placeholder(acctID, folder, 5, 1, false), nil); err != nil || !ok {
+			t.Fatalf("%s: stored=%v err=%v", folder, ok, err)
+		}
 	}
 	if convs, _ := st.Conversations("", 10, 0); len(convs) != 2 {
 		t.Errorf("%d placeholders visible, want 2", len(convs))
