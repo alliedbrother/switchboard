@@ -166,7 +166,7 @@ d="$STANDIN_DIR"
 if [ "$1" = "-i" ]; then read -r line; set -- $line; fi
 cmd=$1; shift
 svc=; acct=; val=
-while [ $# -gt 0 ]; do case $1 in -s) svc=$2; shift;; -a) acct=$2; shift;; -w) val=$2; shift;; esac; shift; done
+while [ $# -gt 0 ]; do case $1 in -s) svc=$2; shift;; -a) acct=$2; shift;; -w) if [ "$cmd" = add-generic-password ]; then val=$2; shift; fi;; esac; shift; done
 svc=$(printf %s "$svc" | tr -d '"'); acct=$(printf %s "$acct" | tr -d '"'); val=$(printf %s "$val" | tr -d '"')
 f="$d/$svc.$acct"
 case $cmd in
