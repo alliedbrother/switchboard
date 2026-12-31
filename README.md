@@ -7,6 +7,7 @@ One inbox for all your messages, run by a hub you control. This repository holds
 | Hub (Go, SQLite with FTS5, read-only IMAP, HTTP API, pairing) | `hub/` | AGPL-3.0-or-later |
 | SwitchboardKit and the Mac app (Swift) | `apps/` | Apache-2.0 |
 | API contract (OpenAPI 3.1) | `api/openapi.yaml` | AGPL-3.0-or-later |
+| Generated Kotlin client | `clients/kotlin/` | Apache-2.0 |
 
 ## Run the hub
 
@@ -105,6 +106,10 @@ cd hub && go run ./cmd/genclient   # regenerate the Swift and Kotlin clients fro
 ```
 
 Automated tests never touch a real mail account or the real Keychain.
+
+## Licence
+
+See [LICENSE](LICENSE) for which licence covers which part: the hub and API contract under AGPL-3.0-or-later, the apps and clients under Apache-2.0.
 
 ## Status
 

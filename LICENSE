@@ -1,0 +1,15 @@
+Switchboard is two licences, one per part of the repository.
+
+Hub: GNU Affero General Public License, version 3 or later (AGPL-3.0-or-later).
+  Applies to everything under hub/ and to the API contract in api/.
+  Full text: hub/LICENSE
+
+Apps and clients: Apache License, version 2.0.
+  Applies to everything under apps/ (the Mac and iPhone app and SwitchboardKit)
+  and clients/ (the generated Kotlin client).
+  Full text: apps/LICENSE (the same text is in clients/kotlin/LICENSE)
+
+Why two: the hub runs the open-source bridges, which are AGPL code, so the hub is
+AGPL too. The apps and clients only talk to the hub over its API, so they are Apache 2.0.
+
+Each release publishes the exact source of the bridges it ships, as the AGPL requires.
