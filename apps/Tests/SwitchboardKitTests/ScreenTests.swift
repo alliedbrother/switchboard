@@ -117,6 +117,7 @@ import Testing
         await screen.select(cs[1].id)
         #expect(screen.thread?.value.isEmpty == false)
 
+        await svc.gate.hold("list:a1")
         screen.sidebarBinding.wrappedValue = .account("a1")
         // No await has happened: nothing of All mail may be shown under the new entry.
         #expect(screen.sidebar == .account("a1"))
@@ -125,7 +126,8 @@ import Testing
         #expect(screen.inbox.shownList.value.isEmpty, "the old mailbox's rows are not shown for the new entry")
         #expect(screen.inbox.shownList.isPending)
 
-        try await Task.sleep(for: .milliseconds(300))
+        await svc.gate.release("list:a1")
+        await screen.reload?.value
         #expect(screen.inbox.shownList.value.map(\.id) == [cs[0].id])
     }
 }

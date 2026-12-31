@@ -591,6 +591,35 @@ func largeAttachmentMail(subject, id, word string) []byte {
 		"--XX\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\n"+pad+"\r\n--XX--\r\n")
 }
 
+// Intent (review finding "imap-large-mail-compatibility", and the flaky-test follow-up SWIT-26): an armed budget
+// stops reading once the limit is passed, so a server streaming an oversized header costs at most the limit.
+// The bound is on the bytes the client reads, counted here directly; socket buffers hold more and are not read.
+func TestBudgetConnStopsReadingAtItsLimit(t *testing.T) {
+	client, server := net.Pipe()
+	go func() {
+		server.Write(bytes.Repeat([]byte("S"), 4<<20))
+		server.Close()
+	}()
+	bc := &budgetConn{Conn: client}
+	bc.arm(maxMeta)
+	var total int
+	var err error
+	for buf := make([]byte, 32<<10); err == nil; {
+		var n int
+		n, err = bc.Read(buf)
+		total += n
+	}
+	if !errors.Is(err, errMetaTooLarge) {
+		t.Fatalf("read ended with %v, want the metadata limit", err)
+	}
+	if total > maxMeta {
+		t.Errorf("read %d bytes past the %d-byte limit", total, maxMeta)
+	}
+	if !bc.tripped.Load() {
+		t.Error("the budget did not record that it tripped")
+	}
+}
+
 // Intent (review finding "imap-large-mail-compatibility"): an unclassified refusal of a large message is not
 // treated as the message being gone: the cursor stays behind it, and when the refusal clears the message and
 // the mail after it are stored.
@@ -624,8 +653,6 @@ func TestOversizedMetadataIsBoundedAndStaysVisible(t *testing.T) {
 	srv, st, acct, _ := setup(t)
 	srv.Append(largeAttachmentMail(strings.Repeat("S", 2<<20), "huge@example.net", "ibis"))
 	srv.Append(bigMail("After the huge one", "after2@example.net", "\r\nplain words about a plover\r\n"))
-	proxy, sent := countingProxy(t, acct.Addr)
-	acct.Addr = proxy
 	n, err := Sync(context.Background(), acct, st)
 	var skipped *SkippedError
 	if !errors.As(err, &skipped) || skipped.Count != 1 {
@@ -647,9 +674,6 @@ func TestOversizedMetadataIsBoundedAndStaysVisible(t *testing.T) {
 	}
 	if !shown {
 		t.Errorf("the oversized message is not visible in the inbox: %+v", convs)
-	}
-	if got := sent.Load(); got > 3<<19 {
-		t.Errorf("server sent %d bytes; the 2 MiB field was read in full", got)
 	}
 	if _, last, _ := st.SyncPosition(acctID, "INBOX"); last != 2 {
 		t.Errorf("cursor at %d, want 2 (past the skipped message)", last)

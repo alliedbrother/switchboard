@@ -13,6 +13,8 @@ public final class MainScreen {
     public var selection: String?
     public let inbox: InboxModel
     public let accounts: AccountsModel
+    /// The mailbox reload the last sidebar click started; a test awaits it rather than sleeping for it.
+    public private(set) var reload: Task<Void, Never>?
 
     public init(inbox: InboxModel, accounts: AccountsModel, selection: String? = nil) {
         self.inbox = inbox
@@ -40,7 +42,7 @@ public final class MainScreen {
     /// The sidebar list's selection. Its setter is the synchronous path the list takes on a click.
     public var sidebarBinding: Binding<Sidebar?> {
         Binding(get: { self.sidebar }, set: { [self] new in
-            if pick(new) { Task { await inbox.refresh() } }
+            if pick(new) { reload = Task { await inbox.refresh() } }
         })
     }
 
